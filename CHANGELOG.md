@@ -3,6 +3,29 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.2.0] — 2026-12-05
+
+### Added
+- **Live view for cameras that relay RTP.** Some cameras (the CP3 Pro, for one)
+  relay RTP — HEVC video, AAC audio and Hikvision metadata — instead of
+  MPEG-PS, so the live view found no pack to cut and stayed on the last alarm
+  picture. The transport is now decided from the first body that arrives.
+  MPEG-PS keeps the existing path; an RTP relay is depacketized, its NAL bodies
+  and AAC decrypted when the camera is encrypted, and muxed back into MPEG-PS
+  with the helpers the bundled `pyezvizapi` already carries. HLS, MJPEG,
+  transcoding and the card therefore stay unchanged.
+- **Audio on an encrypted RTP relay.** A camera that relays RTP also sends AAC;
+  when the live view copies the stream, that audio is copied next to the
+  video, and a transcode still encodes it as AAC.
+
+### Fixed
+- **An info packet that names another payload type no longer drops the video.**
+  The CP3 Pro announces HEVC as payload type 15 in its info packet but sends it
+  as payload type 96, so the route classified every video packet as unknown and
+  the muxer received nothing. A well-known video payload type the route cannot
+  classify is now routed as video, and the per-codec set keeps the well-known
+  types.
+
 ## [2.1.0] — 2026-11-17
 
 ### Added
@@ -569,6 +592,7 @@ battery camera can never be left streaming.
   expose no local RTSP, a bundled Mushroom-styled Lovelace card, and a
   token-guarded MPEG-TS address for go2rtc, Frigate and friends.
 
+[2.2.0]: https://github.com/tarasifua/ezviz_rtsp/releases/tag/v2.2.0
 [2.1.0]: https://github.com/tarasifua/ezviz_rtsp/releases/tag/v2.1.0
 [2.0.0]: https://github.com/tarasifua/ezviz_rtsp/releases/tag/v2.0.0
 [1.6.0]: https://github.com/tarasifua/ezviz_rtsp/releases/tag/v1.6.0
