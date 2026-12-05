@@ -565,12 +565,16 @@ uses, so **it should work with any camera the app can show** — battery cameras
 peepholes, and cameras with video encryption on. A camera that plays in the app
 is expected to play here, but only testing will tell.
 
-These two models have been tested end to end:
+These models have been tested end to end:
 
 | Model | What it is | What was checked |
 |---|---|---|
 | **DP2** | battery video doorbell | Live view at **2048×1296** (H.265 + AAC) through the cloud relay. Verified by the maintainer while building this. |
 | **CB3** | battery camera with solar panel | Live view at **1920×1080** through the cloud relay, and on-demand snapshots (`capture_picture`, 1920×1080) in about **2–5 s**. Tested by **[Riaz Shaik (@riazshaikgp)](https://github.com/riazshaikgp)** on a setup with **eight CB3s**. See [PR #1](https://github.com/tarasifua/ezviz_rtsp/pull/1). |
+| **BC1C** | battery camera | Two cameras on one account: separate devices, live pictures and individual battery levels, after the invalid-MAC fix in **2.2.1**. Tested by **[defender7771986](https://github.com/defender7771986)**; see [issue #4](https://github.com/tarasifua/ezviz_rtsp/issues/4). |
+| **CP1** | indoor pan/tilt camera | Stayed available alongside the BC1Cs on the same account. Tested by **[defender7771986](https://github.com/defender7771986)**. |
+| **TY2** | indoor pan/tilt camera | Stayed available alongside the BC1Cs on the same account. Tested by **[defender7771986](https://github.com/defender7771986)**. |
+| **C6N** | outdoor pan/tilt camera | Stayed available alongside the BC1Cs on the same account. Tested by **[defender7771986](https://github.com/defender7771986)**. |
 
 If you try another model, an issue with the result is welcome.
 

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 from unittest.mock import patch
 
 import pytest
 from homeassistant.components.camera import CameraEntityFeature
 from homeassistant.const import CONF_TYPE, CONF_URL, Platform
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.ezviz_rtsp.const import (
@@ -17,6 +21,8 @@ from custom_components.ezviz_rtsp.const import (
     DATA_LIVE_VIEW,
     DOMAIN,
 )
+
+BAD_MAC = "ffffffecffffff97f"
 
 CAM_DATA = {
     "BK1": {
@@ -34,6 +40,20 @@ CAM_DATA = {
         "encrypted": False,
         "supportExt": {},
     }
+}
+
+# Two BC1Cs as the cloud reports them: different serials, the same junk MAC.
+TWO_CAM_DATA = {
+    "BC1C1": {
+        **copy.deepcopy(CAM_DATA["BK1"]),
+        "name": "Front",
+        "mac_address": BAD_MAC,
+    },
+    "BC1C2": {
+        **copy.deepcopy(CAM_DATA["BK1"]),
+        "name": "Back",
+        "mac_address": BAD_MAC,
+    },
 }
 
 
@@ -60,13 +80,20 @@ class _FakeClient:
         return {}
 
 
+class _TwoCameraClient(_FakeClient):
+    """Two BC1Cs that report the same malformed MAC, as the cloud does."""
+
+    def load_cameras(self, refresh: bool = True) -> dict:
+        return copy.deepcopy(TWO_CAM_DATA)
+
+
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     yield
 
 
-async def _setup(hass) -> MockConfigEntry:
-    entry = MockConfigEntry(
+def _new_entry() -> MockConfigEntry:
+    return MockConfigEntry(
         domain=DOMAIN,
         data={
             CONF_TYPE: ATTR_TYPE_CLOUD,
@@ -82,10 +109,12 @@ async def _setup(hass) -> MockConfigEntry:
         },
         unique_id="owner@example.com",
     )
-    entry.add_to_hass(hass)
+
+
+async def _start(hass, entry: MockConfigEntry, client_cls=_FakeClient) -> None:
     # Only the platforms this fork adds to: the camera, its button, images, sensors.
     with (
-        patch("custom_components.ezviz_rtsp.EzvizClient", _FakeClient),
+        patch("custom_components.ezviz_rtsp.EzvizClient", client_cls),
         patch.dict(
             "custom_components.ezviz_rtsp.PLATFORMS_BY_TYPE",
             {
@@ -101,6 +130,12 @@ async def _setup(hass) -> MockConfigEntry:
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+
+
+async def _setup(hass, client_cls=_FakeClient) -> MockConfigEntry:
+    entry = _new_entry()
+    entry.add_to_hass(hass)
+    await _start(hass, entry, client_cls)
     return entry
 
 
@@ -263,6 +298,70 @@ async def test_bundled_hls_is_served(hass, hass_client) -> None:
     assert resp.status == 200
     assert "javascript" in resp.headers["Content-Type"]
     assert "Hls" in await resp.text()
+
+
+def _camera_devices(hass, entry: MockConfigEntry):
+    """The device-registry entries this integration made for the test cameras."""
+    return [
+        device
+        for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+        if any(
+            identifier[0] == DOMAIN and identifier[1] in TWO_CAM_DATA
+            for identifier in device.identifiers
+        )
+    ]
+
+
+async def test_cameras_reporting_the_same_malformed_mac_stay_separate(hass) -> None:
+    """Two BC1Cs share a junk MAC; they must not become one device (#4)."""
+    entry = await _setup(hass, client_cls=_TwoCameraClient)
+
+    devices = _camera_devices(hass, entry)
+    assert len(devices) == 2
+    assert {identifier for device in devices for identifier in device.identifiers} == {
+        (DOMAIN, "BC1C1"),
+        (DOMAIN, "BC1C2"),
+    }
+    # The junk value is gone; only the serial identifies each camera.
+    assert all(not device.connections for device in devices)
+
+    registry = er.async_get(hass)
+    device_ids = set()
+    for serial in TWO_CAM_DATA:
+        entity_id = registry.async_get_entity_id("camera", DOMAIN, serial)
+        assert entity_id is not None
+        entity_entry = registry.async_get(entity_id)
+        assert entity_entry is not None
+        device_ids.add(entity_entry.device_id)
+    assert len(device_ids) == 2
+
+
+async def test_a_device_merged_by_an_invalid_mac_is_split(hass) -> None:
+    """An installation merged before 2.2.1 is repaired at setup, not left merged."""
+    entry = _new_entry()
+    entry.add_to_hass(hass)
+    registry = dr.async_get(hass)
+    merged = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "BC1C1"), (DOMAIN, "BC1C2")},
+        connections={(CONNECTION_NETWORK_MAC, BAD_MAC)},
+    )
+
+    await _start(hass, entry, _TwoCameraClient)
+
+    devices = _camera_devices(hass, entry)
+    assert len(devices) == 2
+    assert all(not device.connections for device in devices)
+    # The first camera keeps the original device (its name, area and history).
+    kept = next(device for device in devices if device.id == merged.id)
+    assert kept.identifiers == {(DOMAIN, "BC1C1")}
+
+    registry = er.async_get(hass)
+    device_ids = {
+        registry.async_get(registry.async_get_entity_id("camera", DOMAIN, serial)).device_id
+        for serial in TWO_CAM_DATA
+    }
+    assert len(device_ids) == 2
 
 
 async def test_card_devices_websocket_lists_the_camera(hass, hass_ws_client) -> None:

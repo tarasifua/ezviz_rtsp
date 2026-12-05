@@ -11,7 +11,9 @@ from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.const import CONF_TIMEOUT, CONF_TYPE, CONF_URL, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC
 from homeassistant.loader import async_get_integration
 
 from .const import (
@@ -32,6 +34,7 @@ from .const import (
     HLS_URL,
 )
 from .coordinator import EzvizConfigEntry, EzvizDataUpdateCoordinator
+from .entity import normalize_mac
 from .live import async_close_live_streams, async_setup_live_streams
 from .picture import async_load_shapes
 from .pyezvizapi.client import EzvizClient
@@ -104,6 +107,53 @@ async def _async_register_card(hass: HomeAssistant) -> None:
         hass.data[DATA_CARD] = True
 
 
+def _async_repair_legacy_devices(
+    hass: HomeAssistant, entry: EzvizConfigEntry, serials: set[str]
+) -> None:
+    """Undo devices merged by a malformed MAC address and drop the value.
+
+    Until 2.2.1 every camera's ``deviceInfos.mac`` was added as a device
+    connection unchecked. Home Assistant matches a device by its connections
+    as well as identifiers and only ever adds connections, so cameras that
+    reported the same junk MAC (every BC1C reports ``ffffffecffffff97f``) were
+    merged into one device and never split again. Strip those invalid
+    connections and, when they are what merged a device, keep one serial so
+    this setup registers each camera as its own device. Devices merged by hand
+    in the UI have no invalid MAC and are left alone.
+    """
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        invalid_macs = {
+            connection
+            for connection in device.connections
+            if connection[0] == CONNECTION_NETWORK_MAC and normalize_mac(connection[1]) is None
+        }
+        valid_connections = device.connections - invalid_macs
+
+        updates: dict[str, set[tuple[str, str]]] = {}
+        if invalid_macs:
+            updates["new_connections"] = valid_connections
+
+        camera_identifiers = {
+            identifier
+            for identifier in device.identifiers
+            if identifier[0] == DOMAIN and identifier[1] in serials
+        }
+        if invalid_macs and len(camera_identifiers) > 1:
+            keep = min(camera_identifiers)
+            dropped = sorted(identifier[1] for identifier in camera_identifiers - {keep})
+            updates["new_identifiers"] = device.identifiers - (camera_identifiers - {keep})
+            _LOGGER.warning(
+                "Splitting %s into separate devices after an invalid MAC address"
+                " merged them: %s",
+                keep[1],
+                ", ".join(dropped),
+            )
+
+        if updates:
+            registry.async_update_device(device.id, **updates)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> bool:
     """Set up EZVIZ from a config entry."""
     sensor_type: str = entry.data[CONF_TYPE]
@@ -149,6 +199,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
         await coordinator.async_config_entry_first_refresh()
 
         entry.runtime_data = coordinator
+        # Undo the devices an invalid MAC merged before it was validated, so the
+        # platforms below register each camera as its own device.
+        _async_repair_legacy_devices(hass, entry, set(coordinator.data or {}))
         # One cloud live stream per camera, for cameras that expose no local RTSP.
         async_setup_live_streams(hass, entry, coordinator)
         # Ship the card that plays those streams.
