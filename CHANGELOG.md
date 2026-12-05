@@ -3,6 +3,21 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.2.1] — 2026-12-05
+
+### Fixed
+- **Cameras no longer merge into one device because of a malformed MAC address.**
+  The cloud reports the camera MAC verbatim, and every BC1C reports
+  the same junk value (`ffffffecffffff97f`). It was stored as a device
+  connection unchecked, and Home Assistant matches devices by connection, so
+  two BC1Cs became one device with every entity listed twice (#4). A MAC is now
+  used only when it really is one (12 hex characters, normalized to Home
+  Assistant's form). A device already merged in the registry is split back into
+  one device per camera on setup; the first camera keeps the original device
+  with its name, area and history.
+- Cameras confirmed working: added BC1C, CP1, TY2 and C6N to the README, tested
+  by defender7771986.
+
 ## [2.2.0] — 2026-12-05
 
 ### Added
