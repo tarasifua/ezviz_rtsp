@@ -571,10 +571,10 @@ These models have been tested end to end:
 |---|---|---|
 | **DP2** | battery video doorbell | Live view at **2048×1296** (H.265 + AAC) through the cloud relay. Verified by the maintainer while building this. |
 | **CB3** | battery camera with solar panel | Live view at **1920×1080** through the cloud relay, and on-demand snapshots (`capture_picture`, 1920×1080) in about **2–5 s**. Tested by **[Riaz Shaik (@riazshaikgp)](https://github.com/riazshaikgp)** on a setup with **eight CB3s**. See [PR #1](https://github.com/tarasifua/ezviz_rtsp/pull/1). |
-| **BC1C** | battery camera | Two cameras on one account: separate devices, live pictures and individual battery levels, after the invalid-MAC fix in **2.2.1**. Tested by **[defender7771986](https://github.com/defender7771986)**; see [issue #4](https://github.com/tarasifua/ezviz_rtsp/issues/4). |
-| **CP1** | indoor pan/tilt camera | Stayed available alongside the BC1Cs on the same account. Tested by **[defender7771986](https://github.com/defender7771986)**. |
-| **TY2** | indoor pan/tilt camera | Stayed available alongside the BC1Cs on the same account. Tested by **[defender7771986](https://github.com/defender7771986)**. |
-| **C6N** | outdoor pan/tilt camera | Stayed available alongside the BC1Cs on the same account. Tested by **[defender7771986](https://github.com/defender7771986)**. |
+| **BC1C** | battery camera | Reported as working with this integration. |
+| **CP1** | indoor pan/tilt camera | Reported as working with this integration. |
+| **TY2** | indoor pan/tilt camera | Reported as working with this integration. |
+| **C6N** | outdoor pan/tilt camera | Reported as working with this integration. |
 
 If you try another model, an issue with the result is welcome.
 
