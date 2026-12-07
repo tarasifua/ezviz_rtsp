@@ -120,6 +120,16 @@ class LiveStream:
         self._linger: asyncio.TimerHandle | None = None
         self._deadline: asyncio.TimerHandle | None = None
         self._cooldown_until = 0.0
+        # Why the last cool-down happened, so a refused reader is told the truth.
+        self._cooldown_message = "The camera did not stream a moment ago; try again later"
+        # The key that decrypts this camera's video and pictures, resolved once
+        # per camera. It is not the entered verification code as such: the EZVIZ
+        # cloud holds the camera's own key (``get_cam_key``), which is what the
+        # app uses, and a wrong code is otherwise invisible — AES decryption
+        # never fails, it just garbles every frame, so the stream "starts" and
+        # shows nothing.
+        self._media_key: str | None = None
+        self._key_loaded = False
         # Whether the current open has handed a keyframe to its readers.
         self._video = False
         # Whether the copy path may carry audio (an RTP relay with encrypted AAC).
@@ -158,9 +168,51 @@ class LiveStream:
             return True
         return self.external_enabled and hmac.compare_digest(token, self.token)
 
-    def current_code(self) -> str | None:
-        """The verification code to decrypt this camera's video, if any."""
-        return self._code() if self.encrypted else None
+    async def async_code(self) -> str | None:
+        """The key that decrypts this camera's video and alarm pictures.
+
+        The EZVIZ cloud holds the camera's own key (``get_cam_key``), the one
+        the app uses; the code entered under Configure is only a fallback for an
+        account or camera that will not give it up. Resolved once per camera and
+        remembered, so a wrong entered code is not silently used forever.
+        """
+        if not self.encrypted:
+            return None
+        if not self._key_loaded:
+            self._media_key = await self._load_media_key()
+            self._key_loaded = True
+        return self._media_key
+
+    async def _load_media_key(self) -> str | None:
+        """Ask the cloud for the camera's own key, falling back to the code."""
+        fallback = self._code()
+        client = getattr(self._coordinator, "ezviz_client", None)
+        if client is None:
+            return fallback
+        try:
+            key = await self._hass.async_add_executor_job(
+                client.get_cam_key, self.serial
+            )
+        except Exception as err:  # noqa: BLE001 - any failure keeps the code
+            _LOGGER.debug(
+                "Could not read the encryption key of %s from the cloud (%s); "
+                "using the stored verification code",
+                self.serial,
+                err,
+            )
+            return fallback
+        if not isinstance(key, str):
+            return fallback
+        key = key.strip()
+        if not key:
+            return fallback
+        if fallback and key.upper() != fallback.upper():
+            _LOGGER.warning(
+                "The stored verification code of %s is not the camera's key; "
+                "using the key the cloud holds",
+                self.serial,
+            )
+        return key
 
     async def frames(self) -> AsyncGenerator[bytes]:
         """MPEG-PS from the next group of pictures on, for as long as it is read.
@@ -169,9 +221,7 @@ class LiveStream:
         """
         loop = asyncio.get_running_loop()
         if loop.time() < self._cooldown_until:
-            raise EzvizCloudCooldownError(
-                "The camera did not stream a moment ago; try again later"
-            )
+            raise EzvizCloudCooldownError(self._cooldown_message)
         queue: asyncio.Queue[_Item] = asyncio.Queue()
         started = False
         # Everything from the reader's registration on is inside the try: if
@@ -224,10 +274,23 @@ class LiveStream:
                 self.serial,
                 int(self._max_session),
             )
+            # A reader that reconnects at once (a stream worker, a browser) must
+            # not wake the camera straight back up: cool down, so it goes to
+            # sleep. Without this, a client that keeps retrying reopens a fresh
+            # 300 s session the moment this one is cut, and the camera never
+            # sleeps.
+            self._cool_down(
+                "The camera streamed for its battery limit; it is going back to sleep"
+            )
             self._task.cancel()
 
-    def _no_video(self) -> None:
+    def _cool_down(self, message: str) -> None:
+        """Refuse new opens for ``COOLDOWN`` seconds, telling the reader why."""
         self._cooldown_until = asyncio.get_running_loop().time() + COOLDOWN
+        self._cooldown_message = message
+
+    def _no_video(self) -> None:
+        self._cool_down("The camera did not stream a moment ago; try again later")
         if self.on_no_video is not None:
             self.on_no_video()
 
@@ -295,9 +358,10 @@ class LiveStream:
             client = self._coordinator.ezviz_client
             _LOGGER.debug("Opening the EZVIZ cloud stream of %s", self.serial)
             source = LiveSource(client, self.serial, self.channel)
-            # A stored code only decrypts video of an encrypted camera; applying it
-            # to a clear stream would garble it.
-            code = self._code() if self.encrypted else None
+            # The key is resolved from the cloud once the camera is awake (the
+            # first packet has arrived): a code entered under Configure that is
+            # not the camera's key would otherwise garble every frame silently.
+            code: str | None = None
             # Some cameras relay RTP rather than MPEG-PS (the CP3 Pro, for one).
             # The transport is decided from the first body that arrives, because
             # the EZVIZ VTM stream can open with a service packet.
@@ -310,6 +374,7 @@ class LiveStream:
                     )
 
                     rtp = detect_transport(data) == StreamTransport.RTP
+                    code = await self.async_code()
                     # The first group of a clear MPEG-PS stream doesn't decode and
                     # decrypting it garbles it further; RTP starts at a keyframe by
                     # itself, so readers wait for the first one there.
