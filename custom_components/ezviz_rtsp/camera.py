@@ -389,7 +389,7 @@ class EzvizCamera(EzvizEntity, Camera):
         if (
             self.data.get("encrypted")
             and self._live is not None
-            and (code := self._live.current_code()) is not None
+            and (code := await self._live.async_code()) is not None
         ):
             try:
                 content = decrypt_image(content, code)

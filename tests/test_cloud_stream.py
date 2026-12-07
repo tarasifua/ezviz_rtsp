@@ -343,6 +343,70 @@ async def test_battery_stream_has_a_hard_session_limit(upstream) -> None:
     await stream.async_close()
 
 
+async def test_battery_limit_cools_down_so_a_reconnect_cannot_wake_it(upstream) -> None:
+    # A client that reconnects at once (HA's stream worker, a browser) must be
+    # refused after the battery limit, or it reopens a fresh session and the
+    # camera never goes back to sleep.
+    stream = LiveStream(_hass(), _coordinator(), "BK1", 1, lambda: None, battery=True)
+    frames = stream.frames()
+    pending = asyncio.ensure_future(anext(frames))
+    await asyncio.sleep(0)
+    upstream.queue.put_nowait(IMKH + KEY + PACK)
+    assert await pending == KEY
+    stream._session_timeout()
+    await asyncio.sleep(0)
+    with pytest.raises(StopAsyncIteration):
+        await anext(frames)
+    with pytest.raises(EzvizCloudCooldownError, match="battery limit"):
+        await anext(stream.frames())
+    await frames.aclose()
+    await stream.async_close()
+
+
+# --- the decryption key -------------------------------------------------------
+
+
+async def test_cloud_key_is_used_over_the_stored_code(upstream) -> None:
+    # A code the user typed that is not the camera's key is invisible to the
+    # video decryptor (AES never fails), so the key the cloud holds must win.
+    coordinator = _coordinator()
+    coordinator.ezviz_client.get_cam_key.return_value = "CLOUDKEY"
+    stream = LiveStream(
+        _hass(), coordinator, "BK1", 1, lambda: "STORED", encrypted=True
+    )
+    calls: list[str | None] = []
+    with patch.object(
+        live, "decrypt_packs", lambda packs, code, codec: calls.append(code) or packs
+    ):
+        frames = stream.frames()
+        pending = asyncio.ensure_future(anext(frames))
+        await asyncio.sleep(0)
+        upstream.queue.put_nowait(IMKH + _gop(b"stale") + KEY + PACK)
+        await pending
+        await frames.aclose()
+    assert calls == ["CLOUDKEY"]
+    assert await stream.async_code() == "CLOUDKEY"
+    await stream.async_close()
+
+
+async def test_stored_code_is_the_fallback_when_the_cloud_key_fails(upstream) -> None:
+    coordinator = _coordinator()
+    coordinator.ezviz_client.get_cam_key.side_effect = PyEzvizError("2009")
+    stream = LiveStream(
+        _hass(), coordinator, "BK1", 1, lambda: "STORED", encrypted=True
+    )
+    assert await stream.async_code() == "STORED"
+    await stream.async_close()
+
+
+async def test_a_clear_camera_never_asks_the_cloud_for_a_key(upstream) -> None:
+    coordinator = _coordinator()
+    stream = LiveStream(_hass(), coordinator, "BK1", 1, lambda: "STORED", encrypted=False)
+    assert await stream.async_code() is None
+    coordinator.ezviz_client.get_cam_key.assert_not_called()
+    await stream.async_close()
+
+
 async def test_powered_stream_has_no_hard_limit(upstream) -> None:
     stream = _stream()
     frames = stream.frames()

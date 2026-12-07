@@ -50,7 +50,9 @@ it:
    the camera after**; `0` = at once).
 3. Even if a client misbehaves entirely, a battery camera is cut off after
    **5 minutes** of one continuous stream (changeable under **Configure →
-   Maximum stream duration**); powered cameras are not capped.
+   Maximum stream duration**); powered cameras are not capped. After the cut,
+   new opens are refused for the cool-down (60 s), so a client that reconnects
+   at once cannot wake the camera back up before it sleeps.
 
 Every open and close is written to the Home Assistant log
 (`Live view of <serial> is streaming` / `… stopped` / `… hit its N s battery
@@ -107,8 +109,11 @@ per clip on a Raspberry Pi 5.
 
 The SD index is in the camera's local time; the integration reads it in Home
 Assistant's time zone, so the two should match. A camera with video encryption
-on needs its verification code under **Configure → Verification codes**, as for
-the live view; the recording is decrypted with it.
+on is decrypted with the camera's own key, fetched from the EZVIZ cloud
+(`get_cam_key`) as the app does; the code under **Configure → Verification
+codes** is the fallback for when the cloud will not hand it out. A wrong key is
+invisible to AES (it only garbles the video), so the cloud key wins when it is
+available.
 
 ### Cache and storage
 
