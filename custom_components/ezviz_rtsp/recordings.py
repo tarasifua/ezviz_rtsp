@@ -1560,9 +1560,119 @@ def _download_clip(
     return best
 
 
-def ffmpeg_args(fmt: str) -> tuple[str, ...]:
-    """ffmpeg output options for an MP4 of the chosen video format."""
-    if fmt == "hevc":
+_CODEC_PROBE_BYTES = 512 * 1024
+_CODEC_ES_BYTES = 64 * 1024
+# Standard H.264 SPS profile_idc values used to confirm an Annex-B SPS header.
+_H264_PROFILES = frozenset(
+    {44, 66, 77, 83, 86, 88, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244}
+)
+_FFMPEG_GENERIC_LINES = (
+    "Nothing was written into output file",
+    "Error sending frames to consumers",
+    "Task finished with error",
+    "Terminating thread with error",
+    "Error closing file",
+)
+
+
+def _annexb_video_codec(es: bytes) -> str | None:
+    """Detect H.264 vs HEVC from Annex-B parameter-set NAL headers."""
+    hevc_sets: set[int] = set()
+    h264_sets: set[int] = set()
+    start = 0
+    while True:
+        pos = es.find(b"\x00\x00\x01", start)
+        if pos < 0 or pos + 5 > len(es):
+            break
+        b0, b1 = es[pos + 3], es[pos + 4]
+        start = pos + 4
+        if b0 & 0x80:
+            continue
+        hevc_type = (b0 >> 1) & 0x3F
+        layer_id = ((b0 & 0x01) << 5) | (b1 >> 3)
+        tid = b1 & 0x07
+        if layer_id == 0 and tid > 0 and hevc_type in (32, 33, 34):
+            hevc_sets.add(hevc_type)
+        h264_type = b0 & 0x1F
+        nal_ref_idc = (b0 >> 5) & 0x03
+        if h264_type == 7 and nal_ref_idc > 0 and b1 in _H264_PROFILES:
+            h264_sets.add(7)
+        elif h264_type == 8 and nal_ref_idc > 0:
+            h264_sets.add(8)
+    has_hevc = bool(hevc_sets & {32, 33})
+    has_h264 = 7 in h264_sets
+    if has_hevc and not has_h264:
+        return "hevc"
+    if has_h264 and not has_hevc:
+        return "h264"
+    if len(hevc_sets) > len(h264_sets):
+        return "hevc"
+    if len(h264_sets) > len(hevc_sets):
+        return "h264"
+    return None
+
+
+def _ps_video_codec(ps: bytes) -> str | None:
+    """Best-effort video codec (``h264`` or ``hevc``) of an MPEG-PS clip.
+
+    Checks the Program Stream Map (0xBC) first — Hikvision/EZVIZ cameras write
+    one at every group of pictures — and falls back to Annex-B parameter sets in
+    video PES payloads when no map is present.
+    """
+    from .cloud_stream import _IMKH_HEADER, _psm_video_codec
+
+    window = ps[:_CODEC_PROBE_BYTES]
+    i = 0
+    if window[:4] == b"IMKH":
+        if len(window) < _IMKH_HEADER:
+            return None
+        i = _IMKH_HEADER
+    video_es = bytearray()
+    while i + 6 <= len(window):
+        if window[i : i + 3] != b"\x00\x00\x01":
+            i = window.find(b"\x00\x00\x01\xba", i + 1)
+            if i < 0:
+                break
+            continue
+        stream_id = window[i + 3]
+        if stream_id == 0xBA:
+            if i + 14 > len(window):
+                break
+            i += 14 + (window[i + 13] & 7)
+            continue
+        if stream_id == 0xB9:
+            i += 4
+            continue
+        pes_len = int.from_bytes(window[i + 4 : i + 6], "big")
+        if pes_len == 0:
+            next_pack = window.find(b"\x00\x00\x01\xba", i + 6)
+            end = next_pack if next_pack >= 0 else len(window)
+        else:
+            end = i + 6 + pes_len
+        if stream_id == 0xBC:
+            if end <= len(window) and (codec := _psm_video_codec(window[i + 6 : end])) is not None:
+                return codec
+        elif 0xE0 <= stream_id <= 0xEF and len(video_es) < _CODEC_ES_BYTES and i + 9 <= len(window):
+            payload_start = i + 9 + window[i + 8]
+            payload_end = min(end, len(window))
+            if payload_start < payload_end:
+                video_es.extend(window[payload_start:payload_end])
+        if end > len(window):
+            break
+        i = end
+    return _annexb_video_codec(bytes(video_es)) if video_es else None
+
+
+def ffmpeg_args(fmt: str, *, source_codec: str | None = None) -> tuple[str, ...]:
+    """ffmpeg output options for an MP4 of the chosen video format.
+
+    Cameras that record H.264 (such as the DP2C) are stream-copied without the
+    HEVC ``hvc1`` tag for both formats: MP4 rejects ``hvc1`` on an H.264 track,
+    and re-encoding H.264 to H.264 wastes CPU.
+    """
+    if source_codec == "h264":
+        video: tuple[str, ...] = ("-c:v", "copy")
+    elif fmt == "hevc":
         # Copy the camera's HEVC; Safari needs the hvc1 tag to play it.
         video = ("-c:v", "copy", "-tag:v", "hvc1")
     else:
@@ -1577,12 +1687,43 @@ def ffmpeg_args(fmt: str) -> tuple[str, ...]:
     )
 
 
-async def _async_to_mp4(ffmpeg_bin: str, ps: bytes, fmt: str, target: Path) -> None:
+def _ffmpeg_error(stderr: str, returncode: int) -> str:
+    """Pick the most informative error line from ffmpeg's stderr."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if not lines:
+        return str(returncode)
+    for line in lines:
+        if not any(marker in line for marker in _FFMPEG_GENERIC_LINES):
+            return line
+    return lines[-1]
+
+
+def _format_ffmpeg_stderr(stderr: str) -> str:
+    """Cap long ffmpeg stderr output while keeping both its cause and end."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if len(lines) <= 20:
+        return "\n".join(lines)
+    omitted = len(lines) - 20
+    return "\n".join([*lines[:10], f"... ({omitted} more lines) ...", *lines[-10:]])
+
+
+def _is_audio_decode_error(stderr: str) -> bool:
+    """Whether ffmpeg failed in audio decoding rather than video/muxer copy."""
+    return (
+        ("[dec:aac" in stderr or "[aist#" in stderr)
+        and "Tag " not in stderr
+        and "Could not write header" not in stderr
+    )
+
+
+async def _async_run_ffmpeg(
+    ffmpeg_bin: str, ps: bytes, args: tuple[str, ...], target: Path
+) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         ffmpeg_bin,
         "-hide_banner", "-loglevel", "error", "-y",
         "-fflags", "+genpts", "-f", "mpeg", "-i", "pipe:0",
-        *ffmpeg_args(fmt), str(target),
+        *args, str(target),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
@@ -1600,11 +1741,50 @@ async def _async_to_mp4(ffmpeg_bin: str, ps: bytes, fmt: str, target: Path) -> N
                 proc.kill()
             with contextlib.suppress(Exception):
                 await proc.wait()
-    if proc.returncode != 0:
-        message = err.decode(errors="replace").strip().splitlines()
-        raise RecordingError(
-            f"The recording could not be converted: {message[-1] if message else proc.returncode}"
+    rc = proc.returncode if proc.returncode is not None else -1
+    return rc, err.decode(errors="replace")
+
+
+async def _async_to_mp4(ffmpeg_bin: str, ps: bytes, fmt: str, target: Path) -> None:
+    source_codec = _ps_video_codec(ps)
+    args = ffmpeg_args(fmt, source_codec=source_codec)
+    returncode, stderr = await _async_run_ffmpeg(ffmpeg_bin, ps, args, target)
+    if returncode == 0:
+        return
+    # If stream-copying failed for a video/muxer reason (e.g. an unexpected
+    # codec or timestamps the MP4 muxer refuses to copy), fall back to
+    # re-encoding to H.264 instead of failing the recording outright.
+    if (
+        "-c:v" in args
+        and args[args.index("-c:v") + 1] == "copy"
+        and not _is_audio_decode_error(stderr)
+    ):
+        _LOGGER.warning(
+            "Recording stream copy failed (source=%s, format=%s, rc=%s); "
+            "retrying with H.264 transcoding: %s",
+            source_codec or "unknown",
+            fmt,
+            returncode,
+            _ffmpeg_error(stderr, returncode),
         )
+        if formatted := _format_ffmpeg_stderr(stderr):
+            _LOGGER.debug("ffmpeg copy stderr:\n%s", formatted)
+        returncode, stderr = await _async_run_ffmpeg(
+            ffmpeg_bin, ps, ffmpeg_args("h264"), target
+        )
+        if returncode == 0:
+            return
+    if formatted := _format_ffmpeg_stderr(stderr):
+        _LOGGER.warning(
+            "ffmpeg failed converting recording (source=%s, format=%s, rc=%s):\n%s",
+            source_codec or "unknown",
+            fmt,
+            returncode,
+            formatted,
+        )
+    raise RecordingError(
+        f"The recording could not be converted: {_ffmpeg_error(stderr, returncode)}"
+    )
 
 
 def _validate_clip(begin: datetime, end: datetime, fmt: str) -> None:

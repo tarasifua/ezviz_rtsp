@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import threading
 import time
 import zlib
@@ -1991,3 +1992,195 @@ async def test_download_recording_button_updates_the_sensor(hass, _cloud) -> Non
         await hass.async_block_till_done()
 
     assert hass.states.get(sensor_id).state != "unknown"
+
+
+# -- MPEG-PS codec detection and MP4 conversion ---------------------------------
+
+
+def _ps_pack_with_psm(stream_type: int, *, imkh: bool = False) -> bytes:
+    """Minimal MPEG-PS pack header followed by a Program Stream Map."""
+    pack = b"\x00\x00\x01\xba" + b"\x44\x00\x04\x00\x04\x01\x00\x00\x03\xf8"
+    es_map = bytes([stream_type, 0xE0, 0x00, 0x00])
+    psm_body = b"\xe1\xff\x00\x00" + len(es_map).to_bytes(2, "big") + es_map + b"\x00\x00\x00\x00"
+    psm = b"\x00\x00\x01\xbc" + len(psm_body).to_bytes(2, "big") + psm_body
+    prefix = (b"IMKH" + b"\x00" * 36) if imkh else b""
+    return prefix + pack + psm
+
+
+def _ps_pack_with_video_pes(payload: bytes) -> bytes:
+    """Minimal MPEG-PS pack carrying raw video elementary stream bytes (no PSM)."""
+    pack = b"\x00\x00\x01\xba" + b"\x44\x00\x04\x00\x04\x01\x00\x00\x03\xf8"
+    pes_body = b"\x80\x00\x00" + payload
+    pes = b"\x00\x00\x01\xe0" + len(pes_body).to_bytes(2, "big") + pes_body
+    return pack + pes
+
+
+def test_ffmpeg_args_copy_h264_source_without_hvc1_tag() -> None:
+    for requested in ("hevc", "h264"):
+        args = ffmpeg_args(requested, source_codec="h264")
+        assert args[args.index("-c:v") + 1] == "copy"
+        assert "hvc1" not in args
+        assert "-tag:v" not in args
+    hevc_copy = ffmpeg_args("hevc", source_codec="hevc")
+    assert hevc_copy[hevc_copy.index("-c:v") + 1] == "copy"
+    assert "hvc1" in hevc_copy
+    hevc_to_h264 = ffmpeg_args("h264", source_codec="hevc")
+    assert hevc_to_h264[hevc_to_h264.index("-c:v") + 1] == "libx264"
+
+
+def test_ps_video_codec_from_psm_and_imkh() -> None:
+    assert rec_module._ps_video_codec(_ps_pack_with_psm(0x1B)) == "h264"
+    assert rec_module._ps_video_codec(_ps_pack_with_psm(0x1B, imkh=True)) == "h264"
+    assert rec_module._ps_video_codec(_ps_pack_with_psm(0x24)) == "hevc"
+    assert rec_module._ps_video_codec(_ps_pack_with_psm(0x24, imkh=True)) == "hevc"
+    assert rec_module._ps_video_codec(b"PSDATA") is None
+    assert rec_module._ps_video_codec(b"IMKHshort") is None
+
+
+def test_ps_video_codec_falls_back_to_annex_b_without_psm() -> None:
+    h264_es = b"\x00\x00\x00\x01\x67\x64\x00\x1f\xac\x00\x00\x00\x01\x68\xee\x3c\x80"
+    hevc_es = (
+        b"\x00\x00\x00\x01\x40\x01\x0c\x01"
+        b"\x00\x00\x00\x01\x42\x01\x01\x01"
+        b"\x00\x00\x00\x01\x44\x01\xc1\x72"
+    )
+    assert rec_module._ps_video_codec(_ps_pack_with_video_pes(h264_es)) == "h264"
+    assert rec_module._ps_video_codec(_ps_pack_with_video_pes(hevc_es)) == "hevc"
+
+
+def test_ffmpeg_error_picks_specific_line_over_generic_trailer() -> None:
+    hvc1_stderr = (
+        "[mp4 @ 0x1] Tag hvc1 incompatible with output codec id '27' (avc1)\n"
+        "[out#0/mp4 @ 0x2] Could not write header: Invalid data found when processing input\n"
+        "[af#0:1 @ 0x3] Error sending frames to consumers: Invalid data found\n"
+        "[af#0:1 @ 0x3] Task finished with error: Invalid data found\n"
+        "[af#0:1 @ 0x3] Terminating thread with error: Invalid data found\n"
+        "[out#0/mp4 @ 0x2] Nothing was written into output file, "
+        "because at least one of its streams received no packets."
+    )
+    assert (
+        rec_module._ffmpeg_error(hvc1_stderr, 183)
+        == "[mp4 @ 0x1] Tag hvc1 incompatible with output codec id '27' (avc1)"
+    )
+
+    aac_stderr = (
+        "[aac @ 0x1] channel element 0.0 is not allocated\n"
+        "[aist#0:1/aac @ 0x2] [dec:aac @ 0x3] Terminating thread with return code -1145393733\n"
+        "[out#0/mp4 @ 0x4] Nothing was written into output file, "
+        "because at least one of its streams received no packets."
+    )
+    assert (
+        rec_module._ffmpeg_error(aac_stderr, 183)
+        == "[aac @ 0x1] channel element 0.0 is not allocated"
+    )
+
+    generic_only = (
+        "[out#0/mp4 @ 0x2] Nothing was written into output file, "
+        "because at least one of its streams received no packets."
+    )
+    assert rec_module._ffmpeg_error(generic_only, 183) == generic_only
+    assert rec_module._ffmpeg_error("", 183) == "183"
+
+
+async def test_async_to_mp4_copies_h264_source_for_hevc_request(tmp_path) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_run(_bin, _ps, args, _target):
+        calls.append(args)
+        return 0, ""
+
+    with patch.object(rec_module, "_async_run_ffmpeg", side_effect=fake_run):
+        await rec_module._async_to_mp4(
+            "ffmpeg", _ps_pack_with_psm(0x1B, imkh=True), "hevc", tmp_path / "clip.mp4"
+        )
+
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("-c:v") + 1] == "copy"
+    assert "hvc1" not in calls[0]
+
+
+async def test_async_to_mp4_falls_back_to_h264_when_stream_copy_fails(tmp_path) -> None:
+    calls: list[tuple[str, ...]] = []
+    copy_err = (
+        "[out#0/mp4 @ 0x1] Could not write header: Invalid argument\n"
+        "[out#0/mp4 @ 0x1] Nothing was written into output file, "
+        "because at least one of its streams received no packets."
+    )
+
+    async def fake_run(_bin, _ps, args, _target):
+        calls.append(args)
+        if len(calls) == 1:
+            return 183, copy_err
+        return 0, ""
+
+    with patch.object(rec_module, "_async_run_ffmpeg", side_effect=fake_run):
+        await rec_module._async_to_mp4(
+            "ffmpeg", _ps_pack_with_psm(0x24), "hevc", tmp_path / "clip.mp4"
+        )
+
+    assert len(calls) == 2
+    assert calls[0][calls[0].index("-c:v") + 1] == "copy"
+    assert calls[1][calls[1].index("-c:v") + 1] == "libx264"
+
+
+async def test_async_to_mp4_does_not_retry_on_audio_decode_error(tmp_path) -> None:
+    calls: list[tuple[str, ...]] = []
+    aac_err = (
+        "[aac @ 0x1] channel element 0.0 is not allocated\n"
+        "[aist#0:1/aac @ 0x2] [dec:aac @ 0x3] Terminating thread with return code -1145393733\n"
+        "[out#0/mp4 @ 0x4] Nothing was written into output file, "
+        "because at least one of its streams received no packets."
+    )
+
+    async def fake_run(_bin, _ps, args, _target):
+        calls.append(args)
+        return 183, aac_err
+
+    with (
+        patch.object(rec_module, "_async_run_ffmpeg", side_effect=fake_run),
+        pytest.raises(RecordingError, match=r"channel element 0\.0 is not allocated"),
+    ):
+        await rec_module._async_to_mp4(
+            "ffmpeg", _ps_pack_with_psm(0x1B), "hevc", tmp_path / "clip.mp4"
+        )
+
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not installed")
+async def test_async_to_mp4_real_ffmpeg_h264_mpegps_with_hevc_format(tmp_path) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=320x240:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=1",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "mp2",
+        "-f",
+        "mpeg",
+        "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    assert proc.returncode == 0, stderr.decode(errors="replace")
+    ps = b"IMKH" + b"\x00" * 36 + stdout
+    for fmt in ("hevc", "h264"):
+        target = tmp_path / f"clip_{fmt}.mp4"
+        await rec_module._async_to_mp4(ffmpeg_bin, ps, fmt, target)
+        assert target.is_file() and target.stat().st_size > 0
