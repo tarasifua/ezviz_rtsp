@@ -3,6 +3,12 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.2.5] — 2026-12-22
+
+### Fixed
+- **SD-card recordings from H.264 cameras (such as the DP2C) now convert in `hevc`/`auto` mode.** Recording conversion previously assumed every camera records HEVC and always passed `-tag:v hvc1` when copying video, which ffmpeg's MP4 muxer rejected on H.264 streams (#11). The integration now detects the clip's actual video codec from the MPEG-PS stream (stream-copying H.264 directly without `-tag:v hvc1` and without needless re-encoding) and falls back to H.264 transcoding if stream-copying fails for a video/muxer error.
+- **Clearer ffmpeg conversion errors.** Full ffmpeg stderr is now logged on failure, and the error shown to the user picks the specific cause instead of the generic trailing `Nothing was written into output file…` line (#11).
+
 ## [2.2.4] — 2026-12-18
 
 ### Fixed
