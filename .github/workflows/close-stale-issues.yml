@@ -1,0 +1,41 @@
+name: Close stale issues
+
+on:
+  schedule:
+    - cron: "0 3 * * *"   # daily at 03:00 UTC
+  workflow_dispatch:       # allow manual runs
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v11
+        with:
+          # issues only, do not touch pull requests
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+
+          # 7 days without activity -> mark stale and post a comment
+          days-before-stale: 7
+          stale-issue-label: "stale"
+          stale-issue-message: >
+            This issue has been marked as stale because it has had no activity
+            for 7 days. If the issue is still relevant, please leave a comment
+            to keep it open. It will be closed automatically if there is no
+            further activity within the next 7 days.
+
+          # 7 more days without activity -> close the issue
+          days-before-close: 7
+          close-issue-message: >
+            This issue has been closed automatically because there has been no
+            activity for 7 days after it was marked as stale. If the problem
+            persists, please open a new issue with the relevant details.
+
+          # do not touch issues with these labels
+          exempt-issue-labels: "pinned,security,confirmed,in-progress"
+
+          operations-per-run: 100
