@@ -109,11 +109,12 @@ per clip on a Raspberry Pi 5.
 
 The SD index is in the camera's local time; the integration reads it in Home
 Assistant's time zone, so the two should match. A camera with video encryption
-on is decrypted with the camera's own key, fetched from the EZVIZ cloud
-(`get_cam_key`) as the app does; the code under **Configure → Verification
-codes** is the fallback for when the cloud will not hand it out. A wrong key is
-invisible to AES (it only garbles the video), so the cloud key wins when it is
-available.
+on is decrypted with the key saved under **Configure → Verification codes**
+(either entered by hand or fetched explicitly from the EZVIZ cloud via
+`get_cam_key`, with a two-step verification prompt when the account requires
+it). The integration never calls `get_cam_key` in the background during
+streaming, because on accounts with 2FA enabled that endpoint triggers EZVIZ to
+email a one-time security code on every call.
 
 ### Cache and storage
 

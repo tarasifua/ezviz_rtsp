@@ -31,7 +31,12 @@ from custom_components.ezviz_rtsp.live import (
     stream_source,
     uses_cloud_stream,
 )
-from custom_components.ezviz_rtsp.pyezvizapi.exceptions import PyEzvizError
+from custom_components.ezviz_rtsp.pyezvizapi.exceptions import (
+    DeviceException,
+    EzvizAuthVerificationCode,
+    HTTPError,
+    PyEzvizError,
+)
 from custom_components.ezviz_rtsp.recordings import (
     DATA_RECORDINGS,
     RecordingStore,
@@ -454,9 +459,9 @@ async def test_battery_limit_cools_down_so_a_reconnect_cannot_wake_it(upstream) 
 # --- the decryption key -------------------------------------------------------
 
 
-async def test_cloud_key_is_used_over_the_stored_code(upstream) -> None:
-    # A code the user typed that is not the camera's key is invisible to the
-    # video decryptor (AES never fails), so the key the cloud holds must win.
+async def test_stored_code_is_used_without_calling_cloud_key(upstream) -> None:
+    # Live view must never call get_cam_key in the background (on accounts with
+    # 2FA that emails a one-time security code on every call).
     coordinator = _coordinator()
     coordinator.ezviz_client.get_cam_key.return_value = "CLOUDKEY"
     stream = LiveStream(
@@ -472,24 +477,43 @@ async def test_cloud_key_is_used_over_the_stored_code(upstream) -> None:
         upstream.queue.put_nowait(IMKH + _gop(b"stale") + KEY + PACK)
         await pending
         await frames.aclose()
-    assert calls == ["CLOUDKEY"]
-    assert await stream.async_code() == "CLOUDKEY"
+    assert calls == ["STORED"]
+    assert await stream.async_code() == "STORED"
+    coordinator.ezviz_client.get_cam_key.assert_not_called()
     await stream.async_close()
 
 
-async def test_stored_code_is_the_fallback_when_the_cloud_key_fails(upstream) -> None:
+async def test_encrypted_camera_without_stored_code_never_calls_cloud_key(upstream) -> None:
     coordinator = _coordinator()
-    coordinator.ezviz_client.get_cam_key.side_effect = PyEzvizError("2009")
-    stream = LiveStream(
-        _hass(), coordinator, "BK1", 1, lambda: "STORED", encrypted=True
-    )
-    assert await stream.async_code() == "STORED"
+    stream = LiveStream(_hass(), coordinator, "BK1", 1, lambda: None, encrypted=True)
+    assert await stream.async_code() is None
+    coordinator.ezviz_client.get_cam_key.assert_not_called()
     await stream.async_close()
 
 
 async def test_a_clear_camera_never_asks_the_cloud_for_a_key(upstream) -> None:
     coordinator = _coordinator()
     stream = LiveStream(_hass(), coordinator, "BK1", 1, lambda: "STORED", encrypted=False)
+    assert await stream.async_code() is None
+    coordinator.ezviz_client.get_cam_key.assert_not_called()
+    await stream.async_close()
+
+
+async def test_encrypted_state_follows_coordinator_data(upstream) -> None:
+    # Toggling encryption in the EZVIZ app takes effect on the next coordinator
+    # update without reloading the integration.
+    coordinator = _coordinator()
+    coordinator.data["BK1"]["encrypted"] = False
+    stream = LiveStream(_hass(), coordinator, "BK1", 1, lambda: "STORED")
+    assert not stream.encrypted
+    assert await stream.async_code() is None
+
+    coordinator.data["BK1"]["encrypted"] = True
+    assert stream.encrypted
+    assert await stream.async_code() == "STORED"
+
+    coordinator.data["BK1"]["encrypted"] = False
+    assert not stream.encrypted
     assert await stream.async_code() is None
     coordinator.ezviz_client.get_cam_key.assert_not_called()
     await stream.async_close()
@@ -974,9 +998,10 @@ def _options_flow(data: dict) -> MagicMock:
     entry = MagicMock(options={}, data={"type_value": "EZVIZ_CLOUD_ACCOUNT"})
     coordinator = MagicMock()
     coordinator.data = {"BK1": {"name": "Door"}, "BK2": {"name": "Yard"}}
+    coordinator.ezviz_client = MagicMock()
     entry.runtime_data = coordinator
     flow.__dict__["_config_entry"] = entry
-    flow.hass = MagicMock()
+    flow.hass = _hass()
     return flow, entry
 
 
@@ -1004,7 +1029,7 @@ async def test_options_codes_step_lists_cloud_cameras() -> None:
 
 async def test_options_codes_step_saves_and_removes() -> None:
     flow, entry = _options_flow({})
-    result = await flow.async_step_codes({"serial": "BK1", "code": " abcdef "})
+    result = await flow.async_step_codes({"serial": "BK1", "code": " ABCDEF "})
     assert result["type"] == "create_entry"
     assert result["data"]["codes"] == {"BK1": "ABCDEF"}
 
@@ -1014,24 +1039,93 @@ async def test_options_codes_step_saves_and_removes() -> None:
     assert result["data"]["codes"] == {}
 
 
-async def test_options_codes_step_preserves_custom_key_case() -> None:
+async def test_options_codes_step_preserves_exact_case() -> None:
     flow, _ = _options_flow({})
     result = await flow.async_step_codes({"serial": "BK1", "code": " MyKey-123 "})
     assert result["data"]["codes"] == {"BK1": "MyKey-123"}
 
-    # A six-letter custom key is preserved only when the custom key option is on;
-    # otherwise a six-letter value is treated as the label's verification code.
     flow, _ = _options_flow({})
-    result = await flow.async_step_codes(
-        {"serial": "BK1", "code": " aBcDeF ", "custom_key": True}
-    )
+    result = await flow.async_step_codes({"serial": "BK1", "code": " aBcDeF "})
     assert result["data"]["codes"] == {"BK1": "aBcDeF"}
 
-    flow, _ = _options_flow({})
-    result = await flow.async_step_codes(
-        {"serial": "BK1", "code": " aBcDeF ", "custom_key": False}
-    )
-    assert result["data"]["codes"] == {"BK1": "ABCDEF"}
+
+async def test_options_codes_step_fetches_key_from_cloud_directly() -> None:
+    flow, entry = _options_flow({})
+    entry.runtime_data.ezviz_client.get_cam_key.return_value = " MyCloudKey "
+    result = await flow.async_step_codes({"serial": "BK1", "fetch_key": True})
+    assert result["type"] == "create_entry"
+    assert result["data"]["codes"] == {"BK1": "MyCloudKey"}
+    entry.runtime_data.ezviz_client.get_cam_key.assert_called_once_with("BK1")
+
+
+async def test_options_codes_step_fetches_key_with_mfa() -> None:
+    flow, entry = _options_flow({})
+    client = entry.runtime_data.ezviz_client
+    client.get_cam_key.side_effect = [
+        EzvizAuthVerificationCode("20002"),
+        "aBcDeF",
+    ]
+    with patch(
+        "custom_components.ezviz_rtsp.config_flow.uses_cloud_stream", return_value=True
+    ):
+        step = await flow.async_step_codes({"serial": "BK1", "fetch_key": True})
+    assert step["type"] == "form"
+    assert step["step_id"] == "codes_mfa"
+    assert step["description_placeholders"] == {"camera": "Door (BK1)"}
+
+    # Leading zeros in the email/SMS code must be preserved.
+    result = await flow.async_step_codes_mfa({"mfa_code": " 012345 "})
+    assert result["type"] == "create_entry"
+    assert result["data"]["codes"] == {"BK1": "aBcDeF"}
+    assert client.get_cam_key.call_count == 2
+    assert client.get_cam_key.call_args_list[1].args == ("BK1",)
+    assert client.get_cam_key.call_args_list[1].kwargs == {"smscode": "012345"}
+
+
+async def test_options_codes_step_fetch_errors() -> None:
+    flow, entry = _options_flow({})
+    entry.runtime_data.ezviz_client.get_cam_key.side_effect = DeviceException("2009")
+    with patch(
+        "custom_components.ezviz_rtsp.config_flow.uses_cloud_stream", return_value=True
+    ):
+        result = await flow.async_step_codes({"serial": "BK1", "fetch_key": True})
+    assert result["type"] == "form"
+    assert result["step_id"] == "codes"
+    assert result["errors"] == {"base": "camera_unreachable"}
+
+    flow, entry = _options_flow({})
+    entry.runtime_data.ezviz_client.get_cam_key.side_effect = HTTPError("500")
+    with patch(
+        "custom_components.ezviz_rtsp.config_flow.uses_cloud_stream", return_value=True
+    ):
+        result = await flow.async_step_codes({"serial": "BK1", "fetch_key": True})
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    flow, entry = _options_flow({})
+    entry.runtime_data.ezviz_client.get_cam_key.side_effect = PyEzvizError("boom")
+    with patch(
+        "custom_components.ezviz_rtsp.config_flow.uses_cloud_stream", return_value=True
+    ):
+        result = await flow.async_step_codes({"serial": "BK1", "fetch_key": True})
+    assert result["errors"] == {"base": "key_fetch_failed"}
+
+    # Invalid 2FA code stays on codes_mfa and lets the user retry.
+    flow, entry = _options_flow({})
+    entry.runtime_data.ezviz_client.get_cam_key.side_effect = [
+        EzvizAuthVerificationCode("20002"),
+        EzvizAuthVerificationCode("20002"),
+        PyEzvizError("invalid checkcode"),
+    ]
+    await flow.async_step_codes({"serial": "BK1", "fetch_key": True})
+    retry1 = await flow.async_step_codes_mfa({"mfa_code": "111111"})
+    assert retry1["type"] == "form"
+    assert retry1["step_id"] == "codes_mfa"
+    assert retry1["errors"] == {"base": "invalid_mfa"}
+
+    retry2 = await flow.async_step_codes_mfa({"mfa_code": "222222"})
+    assert retry2["type"] == "form"
+    assert retry2["step_id"] == "codes_mfa"
+    assert retry2["errors"] == {"base": "invalid_mfa"}
 
 
 async def test_options_menu_and_video_step() -> None:

@@ -1,5 +1,6 @@
 """Config flow for EZVIZ."""
 
+import functools
 import logging
 import secrets
 from collections.abc import Mapping
@@ -70,7 +71,9 @@ from .live import LINGER, MAX_SESSION, uses_cloud_stream
 from .pyezvizapi.client import EzvizClient
 from .pyezvizapi.exceptions import (
     AuthTestResultFailed,
+    DeviceException,
     EzvizAuthVerificationCode,
+    HTTPError,
     InvalidHost,
     InvalidURL,
     PyEzvizError,
@@ -79,9 +82,9 @@ from .pyezvizapi.test_cam_rtsp import TestRTSPAuth
 
 # A form-only field: it is not stored, it just asks for a new token on save.
 CONF_ROTATE_TOKEN = "rotate_token"
-# A form-only field: it selects whether the entered code is a case-sensitive
-# custom encryption key instead of the six-letter verification code.
-CONF_CUSTOM_KEY = "custom_key"
+# A form-only field: asks the EZVIZ cloud for the camera's encryption key
+# (with a two-step verification prompt when the account requires one).
+CONF_FETCH_KEY = "fetch_key"
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_OPTIONS = {
@@ -492,6 +495,9 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
 class EzvizOptionsFlowHandler(OptionsFlowWithReload):
     """Handle EZVIZ client options."""
 
+    _key_serial: str | None = None
+    _key_camera_name: str = ""
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -541,32 +547,59 @@ class EzvizOptionsFlowHandler(OptionsFlowWithReload):
     async def async_step_codes(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Set the verification code of a cloud camera, for encrypted video.
+        """Set or fetch the encryption key of a cloud camera, for encrypted video.
 
-        Only cameras with video encryption turned on need one; the code decrypts
+        Only cameras with video encryption turned on need one; the key decrypts
         the cloud live stream inside Home Assistant and never reaches a browser.
         """
         options = self.config_entry.options
         codes: dict[str, str] = dict(options.get(CONF_CODES, {}))
+        errors: dict[str, str] = {}
 
         if user_input is not None:
             serial = user_input[CONF_SERIAL]
-            code = user_input.get(CONF_CODE, "").strip()
-            # The label's verification code is six capitals; a custom encryption
-            # key is case-sensitive and must be saved exactly as entered, even
-            # when a custom key happens to be six letters (hence the option).
-            if (
-                not user_input.get(CONF_CUSTOM_KEY)
-                and len(code) == 6
-                and code.isascii()
-                and code.isalpha()
-            ):
-                code = code.upper()
-            if code:
-                codes[serial] = code
+            if user_input.get(CONF_FETCH_KEY):
+                client = getattr(
+                    getattr(self.config_entry, "runtime_data", None),
+                    "ezviz_client",
+                    None,
+                )
+                if client is None:
+                    errors["base"] = "cannot_connect"
+                else:
+                    try:
+                        key = await self.hass.async_add_executor_job(
+                            client.get_cam_key, serial
+                        )
+                    except EzvizAuthVerificationCode:
+                        self._key_serial = serial
+                        self._key_camera_name = self._camera_label(serial)
+                        return await self.async_step_codes_mfa()
+                    except DeviceException:
+                        errors["base"] = "camera_unreachable"
+                    except HTTPError:
+                        errors["base"] = "cannot_connect"
+                    except PyEzvizError as err:
+                        _LOGGER.warning(
+                            "Could not fetch encryption key for %s: %s", serial, err
+                        )
+                        errors["base"] = "key_fetch_failed"
+                    else:
+                        if isinstance(key, str) and key.strip():
+                            codes[serial] = key.strip()
+                            return self.async_create_entry(
+                                title="", data={**options, CONF_CODES: codes}
+                            )
+                        errors["base"] = "key_fetch_failed"
             else:
-                codes.pop(serial, None)
-            return self.async_create_entry(title="", data={**options, CONF_CODES: codes})
+                code = user_input.get(CONF_CODE, "").strip()
+                if code:
+                    codes[serial] = code
+                else:
+                    codes.pop(serial, None)
+                return self.async_create_entry(
+                    title="", data={**options, CONF_CODES: codes}
+                )
 
         cameras = self._async_cloud_cameras()
         if not cameras:
@@ -595,10 +628,77 @@ class EzvizOptionsFlowHandler(OptionsFlowWithReload):
                     probatio.Optional(CONF_CODE): TextSelector(
                         TextSelectorConfig(type=TextSelectorType.PASSWORD)
                     ),
-                    probatio.Optional(CONF_CUSTOM_KEY, default=False): BooleanSelector(),
+                    probatio.Optional(
+                        CONF_FETCH_KEY,
+                        default=bool((user_input or {}).get(CONF_FETCH_KEY, False)),
+                    ): BooleanSelector(),
                 }
             ),
+            errors=errors,
         )
+
+    async def async_step_codes_mfa(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Finish fetching a camera's encryption key with the 2FA code from EZVIZ."""
+        if self._key_serial is None:
+            return self.async_abort(reason="unknown")
+
+        serial = self._key_serial
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            mfa_code = str(user_input.get(CONF_MFA, "")).strip()
+            client = getattr(
+                getattr(self.config_entry, "runtime_data", None),
+                "ezviz_client",
+                None,
+            )
+            if not mfa_code:
+                errors["base"] = "invalid_mfa"
+            elif client is None:
+                errors["base"] = "cannot_connect"
+            else:
+                try:
+                    key = await self.hass.async_add_executor_job(
+                        functools.partial(client.get_cam_key, serial, smscode=mfa_code)
+                    )
+                except EzvizAuthVerificationCode:
+                    errors["base"] = "invalid_mfa"
+                except DeviceException:
+                    errors["base"] = "camera_unreachable"
+                except HTTPError:
+                    errors["base"] = "cannot_connect"
+                except PyEzvizError as err:
+                    _LOGGER.warning(
+                        "Could not fetch encryption key for %s with 2FA code: %s",
+                        serial,
+                        err,
+                    )
+                    errors["base"] = "invalid_mfa"
+                else:
+                    if isinstance(key, str) and key.strip():
+                        options = self.config_entry.options
+                        codes: dict[str, str] = dict(options.get(CONF_CODES, {}))
+                        codes[serial] = key.strip()
+                        self._key_serial = None
+                        self._key_camera_name = ""
+                        return self.async_create_entry(
+                            title="", data={**options, CONF_CODES: codes}
+                        )
+                    errors["base"] = "key_fetch_failed"
+
+        return self.async_show_form(
+            step_id="codes_mfa",
+            data_schema=probatio.Schema({probatio.Required(CONF_MFA): str}),
+            description_placeholders={"camera": self._key_camera_name or serial},
+            errors=errors,
+        )
+
+    def _camera_label(self, serial: str) -> str:
+        """Human-readable label for a camera serial in form descriptions."""
+        data = getattr(getattr(self.config_entry, "runtime_data", None), "data", None) or {}
+        name = data.get(serial, {}).get("name")
+        return f"{name} ({serial})" if name else serial
 
     def _async_cloud_cameras(self) -> list[tuple[str, str]]:
         """The cloud-streamed cameras of the account, as (serial, name)."""

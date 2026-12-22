@@ -2023,8 +2023,7 @@ async def _async_fetch(
             live = find_stream(hass, serial)
             if live is not None and live.active:
                 raise RecordingError("The camera is streaming live; stop the live view first")
-            # The cloud holds the camera's own key; the stored code is only the
-            # fallback (see LiveStream.async_code).
+            # Use the camera's stored decryption key when encryption is on.
             code = await live.async_code() if live is not None else camera.code
             state["stage"] = "downloading"
             ps = await hass.async_add_executor_job(

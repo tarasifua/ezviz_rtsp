@@ -200,7 +200,14 @@
   },
   "options": {
     "abort": {
-      "no_cameras": "This account has no cloud-streamed cameras to set a code for."
+      "no_cameras": "This account has no cloud-streamed cameras to set a code for.",
+      "unknown": "Unexpected error"
+    },
+    "error": {
+      "camera_unreachable": "The camera could not be reached. Wake it and try again.",
+      "cannot_connect": "Failed to connect",
+      "invalid_mfa": "EZVIZ rejected the code or could not read the key. Check the newest code and try again.",
+      "key_fetch_failed": "Could not fetch the encryption key from the EZVIZ cloud."
     },
     "step": {
       "init": {
@@ -229,16 +236,23 @@
       "codes": {
         "data": {
           "code": "Verification code or custom key",
-          "custom_key": "Custom encryption key (keep case)",
+          "fetch_key": "Fetch key from EZVIZ cloud",
           "serial": "Camera"
         },
         "data_description": {
-          "code": "Six capital letters on the camera's label, or a custom encryption key entered exactly as set. Lower-case six-letter codes are saved as capitals. Leave it empty to remove the stored code.",
-          "custom_key": "Turn this on when the camera uses a custom encryption key whose case matters, including one that is six letters. The value is then stored exactly as entered.",
+          "code": "Six capital letters on the camera's label, or your custom encryption key (case-sensitive, stored exactly as entered). Leave it empty to remove the stored code.",
+          "fetch_key": "Ask the EZVIZ cloud for this camera's encryption key instead of typing it here. Works for the camera's default key; if you set a custom encryption password in the EZVIZ app, the cloud may not hold it — enter your custom key in the field above instead. If your account uses two-step verification, EZVIZ will send a one-time code by e-mail or SMS and the next screen will ask for it.",
           "serial": "Cameras that stream through the EZVIZ cloud, such as battery cameras."
         },
-        "description": "Only cameras with video encryption turned on need a code. It decrypts the cloud live stream inside Home Assistant, so it never reaches a browser. Cameras marked ✓ already have one.",
+        "description": "Only cameras with video encryption turned on need a key. Enter the code from the camera's label, your custom encryption key, or fetch the key from the EZVIZ cloud. It decrypts the stream inside Home Assistant and never reaches a browser. Cameras marked ✓ already have one.",
         "title": "Verification codes"
+      },
+      "codes_mfa": {
+        "data": {
+          "mfa_code": "Verification code"
+        },
+        "description": "EZVIZ sent a one-time verification code by e-mail or SMS for {camera}. Enter it to fetch and save the camera's encryption key.",
+        "title": "Two-step verification"
       },
       "recordings": {
         "data": {

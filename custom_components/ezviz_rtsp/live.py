@@ -96,7 +96,7 @@ class LiveStream:
         internal_token: str | None = None,
         external_enabled: bool = True,
         transcode: bool = False,
-        encrypted: bool = False,
+        encrypted: bool | None = None,
         battery: bool = False,
         max_session: float = MAX_SESSION,
         linger: float = LINGER,
@@ -107,7 +107,9 @@ class LiveStream:
         self.channel = channel
         self._code = code
         # A verification code only means something when the camera encrypts video.
-        self.encrypted = encrypted
+        # ``None`` reads the live state from coordinator.data on every check so
+        # toggling encryption in the EZVIZ app takes effect without a reload.
+        self._encrypted = encrypted
         # A battery camera gets a hard cap on how long it may stream (max_session
         # seconds; 0 disables the cap).
         self.battery = battery
@@ -122,14 +124,6 @@ class LiveStream:
         self._cooldown_until = 0.0
         # Why the last cool-down happened, so a refused reader is told the truth.
         self._cooldown_message = "The camera did not stream a moment ago; try again later"
-        # The key that decrypts this camera's video and pictures, resolved once
-        # per camera. It is not the entered verification code as such: the EZVIZ
-        # cloud holds the camera's own key (``get_cam_key``), which is what the
-        # app uses, and a wrong code is otherwise invisible — AES decryption
-        # never fails, it just garbles every frame, so the stream "starts" and
-        # shows nothing.
-        self._media_key: str | None = None
-        self._key_loaded = False
         # Whether the current open has handed a keyframe to its readers.
         self._video = False
         # Whether the copy path may carry audio (an RTP relay with encrypted AAC).
@@ -168,51 +162,36 @@ class LiveStream:
             return True
         return self.external_enabled and hmac.compare_digest(token, self.token)
 
+    @property
+    def encrypted(self) -> bool:
+        """Whether the camera currently encrypts video."""
+        if self._encrypted is not None:
+            return self._encrypted
+        data = getattr(self._coordinator, "data", None)
+        if isinstance(data, Mapping) and isinstance(
+            camera := data.get(self.serial), Mapping
+        ):
+            return bool(camera.get("encrypted"))
+        return False
+
+    @encrypted.setter
+    def encrypted(self, value: bool | None) -> None:
+        self._encrypted = value
+
     async def async_code(self) -> str | None:
         """The key that decrypts this camera's video and alarm pictures.
 
-        The EZVIZ cloud holds the camera's own key (``get_cam_key``), the one
-        the app uses; the code entered under Configure is only a fallback for an
-        account or camera that will not give it up. Resolved once per camera and
-        remembered, so a wrong entered code is not silently used forever.
+        Reads the key stored under Configure -> Verification codes (entered by
+        hand or fetched from the EZVIZ cloud there). Never calls ``get_cam_key``
+        in the background, because on accounts with two-step verification EZVIZ
+        emails a one-time security code on every call.
         """
         if not self.encrypted:
             return None
-        if not self._key_loaded:
-            self._media_key = await self._load_media_key()
-            self._key_loaded = True
-        return self._media_key
-
-    async def _load_media_key(self) -> str | None:
-        """Ask the cloud for the camera's own key, falling back to the code."""
-        fallback = self._code()
-        client = getattr(self._coordinator, "ezviz_client", None)
-        if client is None:
-            return fallback
-        try:
-            key = await self._hass.async_add_executor_job(
-                client.get_cam_key, self.serial
-            )
-        except Exception as err:  # noqa: BLE001 - any failure keeps the code
-            _LOGGER.debug(
-                "Could not read the encryption key of %s from the cloud (%s); "
-                "using the stored verification code",
-                self.serial,
-                err,
-            )
-            return fallback
-        if not isinstance(key, str):
-            return fallback
-        key = key.strip()
-        if not key:
-            return fallback
-        if fallback and key.upper() != fallback.upper():
-            _LOGGER.warning(
-                "The stored verification code of %s is not the camera's key; "
-                "using the key the cloud holds",
-                self.serial,
-            )
-        return key
+        code = self._code()
+        if isinstance(code, str):
+            code = code.strip()
+        return code or None
 
     async def frames(self) -> AsyncGenerator[bytes]:
         """MPEG-PS from the next group of pictures on, for as long as it is read.
@@ -358,9 +337,8 @@ class LiveStream:
             client = self._coordinator.ezviz_client
             _LOGGER.debug("Opening the EZVIZ cloud stream of %s", self.serial)
             source = LiveSource(client, self.serial, self.channel)
-            # The key is resolved from the cloud once the camera is awake (the
-            # first packet has arrived): a code entered under Configure that is
-            # not the camera's key would otherwise garble every frame silently.
+            # A stored code only decrypts video of an encrypted camera; applying
+            # it to a clear stream would garble it.
             code: str | None = None
             # Some cameras relay RTP rather than MPEG-PS (the CP3 Pro, for one).
             # The transport is decided from the first body that arrives, because
@@ -375,6 +353,12 @@ class LiveStream:
 
                     rtp = detect_transport(data) == StreamTransport.RTP
                     code = await self.async_code()
+                    if self.encrypted and not code:
+                        _LOGGER.warning(
+                            "Camera %s encrypts video, but no verification code or "
+                            "encryption key is saved under Configure -> Verification codes",
+                            self.serial,
+                        )
                     # The first group of a clear MPEG-PS stream doesn't decode and
                     # decrypting it garbles it further; RTP starts at a keyframe by
                     # itself, so readers wait for the first one there.
@@ -756,7 +740,6 @@ def async_setup_live_streams(
             internal_token=internal_token,
             external_enabled=stream_enabled,
             transcode=transcode,
-            encrypted=bool(value.get("encrypted")),
             battery=battery,
             max_session=max_session,
             linger=linger,

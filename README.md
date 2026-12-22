@@ -205,13 +205,14 @@ Everything below lives under **Configure** on the integration:
   browser or phone already handles H.265, turn it off to save CPU. The bundled
   card shows its own MJPEG and never needs this.
 - **Verification codes** — only matters for cameras with *video encryption*
-  enabled. For those the integration uses the camera's own key, fetched from the
-  EZVIZ cloud the same way the app does; the code you type here (the six-letter
-  code from the camera's label) is a fallback for an account or camera the cloud
-  will not hand it out for. Custom encryption keys are stored with their case
-  intact: turn on the custom key option for a key that is itself six letters.
-  Either way it decrypts the stream inside Home Assistant and is never sent to a
-  browser.
+  enabled. Type the six capital letters from the camera's label or your custom
+  encryption key (stored with its exact case), or turn on **Fetch key from EZVIZ
+  cloud** to read the camera's key directly from EZVIZ (works for the default
+  key; a custom encryption password set in the EZVIZ app may not be held by the
+  cloud and should be entered by hand; if your account uses two-step
+  verification, EZVIZ emails a one-time code and the next screen asks for it).
+  The stored key decrypts the stream inside Home Assistant and is never sent to
+  a browser.
 - **Maximum stream duration** — how long one battery-camera live stream may run
   before the integration stops it, in seconds (default **300**; `0` removes the
   cap). This is the safety net that keeps a battery camera from being left
@@ -531,8 +532,8 @@ recording is also readable from the **Media** browser under `ezviz_rtsp`.
 - **Time zone.** The SD index is in the camera's local time. The integration
   reads it in Home Assistant's time zone, so the two should match.
 - **Encrypted cameras.** A camera with video encryption on is decrypted with the
-  camera's own key, fetched from the cloud as for the live view; the code under
-  **Configure → Verification codes** is the fallback.
+  key saved under **Configure → Verification codes** (entered by hand or fetched
+  from the EZVIZ cloud there), the same as for the live view.
 
 ---
 
@@ -621,11 +622,9 @@ belongs to.
 <summary>A stored code garbles the picture</summary>
 
 A verification code is only applied to cameras that actually encrypt video.
-Encrypted cameras use the key the EZVIZ cloud holds (the one the app uses); the
-code under **Configure → Verification codes** is the fallback for when the cloud
-will not give it up, so re-check it there if a picture is garbled. A custom
-encryption key is case-sensitive: re-enter it exactly as set and turn on the
-custom key option, even if it is six letters.
+Re-check the key under **Configure → Verification codes** (keys are
+case-sensitive and stored exactly as entered), or use **Fetch key from EZVIZ
+cloud** there to read the camera's own key from EZVIZ.
 
 </details>
 
