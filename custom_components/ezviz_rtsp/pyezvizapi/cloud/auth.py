@@ -6,23 +6,76 @@ persisted before discovery; storage failures must propagate to the caller.
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
+import time
 from typing import Any
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 import requests
 
 from custom_components.ezviz_rtsp.pyezvizapi.cloud import transport as _http_transport
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.budget import budgeted_http_call
-from custom_components.ezviz_rtsp.pyezvizapi.cloud.endpoints import API_ENDPOINT_REFRESH_SESSION_ID, API_ENDPOINT_SERVER_INFO
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.endpoints import (
+    API_ENDPOINT_LOGIN_PUBLIC_KEY,
+    API_ENDPOINT_REFRESH_SESSION_ID,
+    API_ENDPOINT_SERVER_INFO,
+)
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.identity import resolve_feature_code
-from custom_components.ezviz_rtsp.pyezvizapi.cloud.responses import meta_code, object_section, parse_json, response_summary
-from custom_components.ezviz_rtsp.pyezvizapi.cloud.token import validate_feature_code
-from custom_components.ezviz_rtsp.pyezvizapi.constants import FEATURE_CODE
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.responses import (
+    is_temporary_status,
+    meta_code,
+    object_section,
+    parse_json,
+    response_summary,
+)
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.token import push_user_id, validate_login_identity
+from custom_components.ezviz_rtsp.pyezvizapi.constants import FEATURE_CODE, TERMINAL_NAME_B64, Channel99Profile, HttpProfile
 from custom_components.ezviz_rtsp.pyezvizapi.exceptions import EzvizAuthTokenExpired, HTTPError, PyEzvizError
 from custom_components.ezviz_rtsp.pyezvizapi.push.longlink.profile import profile_for_token, synchronize_http_headers
 
 # Older callers and MQTT retain this helper import as the same object.
 isolated_session = _http_transport.isolated_session
+
+_BASE64_WHITESPACE_TABLE = str.maketrans("", "", " \t\r\n")
+
+
+def fetch_login_public_key(session: requests.Session, api_url: str, timeout: float) -> str:
+    """Return the base64 X.509 RSA key the app uses to wrap the login password."""
+    response = budgeted_http_call(
+        session,
+        "get",
+        url=f"https://{api_url}{API_ENDPOINT_LOGIN_PUBLIC_KEY}",
+        allow_redirects=False,
+        timeout=timeout,
+    )
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as error:
+        raise HTTPError from error
+    result = parse_json(response)
+    key = result.get("publicKey")
+    if meta_code(result) != 200 or not isinstance(key, str) or not key:
+        raise PyEzvizError(f"Login public key unavailable: {response_summary(result)}")
+    return key
+
+
+def encrypt_login_password(
+    public_key: str, password_digest: str, *, now: float | None = None
+) -> str:
+    """Wrap the MD5 password digest like the retained Android app: RSA/PKCS#1 v1.5 of ``digest,epoch``."""
+    try:
+        key = serialization.load_der_public_key(
+            base64.b64decode(public_key.translate(_BASE64_WHITESPACE_TABLE), validate=True)
+        )
+    except ValueError as error:
+        raise PyEzvizError("Invalid login public key") from error
+    if not isinstance(key, rsa.RSAPublicKey):
+        raise PyEzvizError("Login public key is not RSA")
+    epoch = int(time.time() if now is None else now)
+    plain = f"{password_digest},{epoch}".encode()
+    return base64.b64encode(key.encrypt(plain, padding.PKCS1v15())).decode()
 
 
 def discover_services(
@@ -46,6 +99,53 @@ def discover_services(
     return urls
 
 
+class RefreshRejected(PyEzvizError):
+    """The server refused this refresh or did not return a usable credential pair."""
+
+
+def _remember_registration(token: dict[str, Any], profile: HttpProfile) -> None:
+    if isinstance(profile, Channel99Profile) and profile.registration_marker is not None:
+        token["push_register_json"] = profile.registration_marker
+
+
+def install_login_credentials(
+    token: dict[str, Any], result: dict[str, Any], *, feature_code: str
+) -> str:
+    """Validate the entire successful login before committing it to the shared token."""
+    session = object_section(result, "loginSession", required=True)
+    user = object_section(result, "loginUser", required=True)
+    area = object_section(result, "loginArea", required=True)
+
+    def required(section: dict[str, Any], key: str) -> str:
+        value = section.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise PyEzvizError(f"Missing or invalid login field: {key}")
+        return value
+
+    session_id = required(session, "sessionId")
+    refresh_id = required(session, "rfSessionId")
+    username = required(user, "username")
+    region = required(area, "apiDomain")
+    profile = profile_for_token(token)
+    if isinstance(profile, Channel99Profile):
+        raw_id = user.get("userId")
+        user_id = push_user_id(str(raw_id) if type(raw_id) is int else raw_id, profile)
+        if token.get("user_id") != user_id:
+            token.pop("push_state", None)
+        token["user_id"] = user_id
+    token.update(
+        session_id=session_id,
+        rf_session_id=refresh_id,
+        username=username,
+        api_url=region,
+        feature_code=feature_code,
+    )
+    _remember_registration(token, profile)
+    # Discovery must never be saved alongside a different account or region.
+    token.pop("service_urls", None)
+    return session_id
+
+
 def refresh_credentials(
     session: requests.Session,
     token: dict[str, Any],
@@ -57,7 +157,8 @@ def refresh_credentials(
 ) -> None:
     """Rotate an existing login; account/password fallback belongs to the caller."""
     selected = resolve_feature_code(feature_code, FEATURE_CODE)
-    validate_feature_code(token, feature_code=selected)
+    validate_login_identity(token, feature_code=selected)
+    profile = profile_for_token(token)
     try:
         response = budgeted_http_call(
             session,
@@ -66,7 +167,8 @@ def refresh_credentials(
             data={
                 "refreshSessionId": token["rf_session_id"],
                 "featureCode": selected,
-                **profile_for_token(token).registration,
+                **profile.registration,
+                **({"cuName": TERMINAL_NAME_B64} if token.get("brand") == "beansview" else {}),
             },
             allow_redirects=False,
             timeout=timeout,
@@ -74,16 +176,22 @@ def refresh_credentials(
         response.raise_for_status()
     except requests.HTTPError as error:
         raise HTTPError from error
+    if 300 <= response.status_code < 400:
+        raise RefreshRejected("Credential refresh redirect refused")
     try:
         result = parse_json(response)
     except PyEzvizError as error:
-        raise PyEzvizError("Impossible to decode refresh response") from error
+        raise RefreshRejected("Impossible to decode refresh response") from error
     code = meta_code(result)
     if code in (401, 403):
         raise EzvizAuthTokenExpired("Token expired; login with username and password required")
     if code != 200:
-        raise PyEzvizError(f"Error renewing login token: {response_summary(result)}")
-    info = object_section(result, "sessionInfo", required=True)
+        error_type = PyEzvizError if is_temporary_status(code) else RefreshRejected
+        raise error_type(f"Error renewing login token: {response_summary(result)}")
+    try:
+        info = object_section(result, "sessionInfo", required=True)
+    except PyEzvizError as error:
+        raise RefreshRejected("Invalid refresh credential fields") from error
     session_id, refresh_id = info.get("sessionId"), info.get("refreshSessionId")
     if (
         not isinstance(session_id, str)
@@ -91,9 +199,10 @@ def refresh_credentials(
         or not isinstance(refresh_id, str)
         or not refresh_id
     ):
-        raise PyEzvizError("Invalid refresh credential fields")
+        raise RefreshRejected("Invalid refresh credential fields")
     token.update(session_id=session_id, rf_session_id=refresh_id)
     token["feature_code"] = selected
+    _remember_registration(token, profile)
     synchronize_http_headers(
         session.headers, profile_for_token(token), token["session_id"], scope="session"
     )

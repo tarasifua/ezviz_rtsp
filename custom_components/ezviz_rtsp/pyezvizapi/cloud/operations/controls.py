@@ -10,7 +10,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping as _StaticMapping
 from types import ModuleType as _ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
+
+from custom_components.ezviz_rtsp.pyezvizapi._shared.coercion import decode_json
+from custom_components.ezviz_rtsp.pyezvizapi._shared.image_settings import (
+    NIGHT_FILL_LIGHT_DOMAIN,
+    NIGHT_FILL_LIGHT_PROPERTY,
+    night_fill_light_payload,
+)
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.endpoints import API_ENDPOINT_PEOPLE_DETECTION_SWITCH
 
 if TYPE_CHECKING:
     import custom_components.ezviz_rtsp.pyezvizapi._typing.client as _owner_types
@@ -157,6 +165,34 @@ def switch_status_other(
     return True
 
 
+def set_people_detection(
+    self: _owner_types.EzvizClient,
+    serial: str,
+    enabled: bool,
+    channel_no: int,
+    max_retries: int,
+    *,
+    _owner: _ModuleType,
+) -> bool:
+    """Write switch 200 using the app's dedicated People detection endpoint."""
+    if max_retries > _owner.MAX_RETRIES:
+        raise _owner.PyEzvizError("Can't gather proper data. Max retries exceeded.")
+    payload = self._request_json(
+        "POST",
+        API_ENDPOINT_PEOPLE_DETECTION_SWITCH,
+        data={
+            "deviceSerial": serial,
+            "channelNo": channel_no,
+            "enable": int(enabled),
+            "type": _owner.DeviceSwitchType.HUMAN_INTELLIGENT_DETECTION.value,
+        },
+        retry_401=True,
+        max_retries=max_retries,
+    )
+    self._ensure_ok(payload, "Could not set people detection")
+    return True
+
+
 def set_camera_defence(
     self: _owner_types.EzvizClient,
     serial: str,
@@ -250,6 +286,96 @@ def set_night_vision_mode(
     return self.set_device_config_by_key(
         serial, value=f'{{"graphicType":{mode},"luminance":{luminance}}}', key="NightVision_Model"
     )
+
+
+def set_night_vision_settings(
+    self: _owner_types.EzvizClient,
+    serial: str,
+    mode: int,
+    luminance: int,
+    duration: int,
+    *,
+    _owner: _ModuleType,
+) -> bool:
+    """Send the Android app's complete channel-1 night-vision request."""
+    if any(type(value) is not int or value < 0 for value in (mode, luminance, duration)):
+        raise _owner.PyEzvizError("Night vision settings must be non-negative integers")
+    value = {"graphicType": mode, "luminance": luminance, "duration": duration}
+    self.set_device_key_value(
+        serial, 1, "NightVision_Model", _owner.json.dumps(value, separators=(",", ":"))
+    )
+    return True
+
+
+class BacklightCompensation(TypedDict):
+    """Reported legacy backlight compensation configuration."""
+
+    mode: int
+    enabled: bool
+    position: int
+
+
+def _dev_config_object(
+    self: _owner_types.EzvizClient, serial: str, key: str
+) -> _owner_types.Mapping[str, _owner_types.Any]:
+    data = decode_json(self.get_dev_config(serial, 1, key).get("valueInfo"))
+    return data if isinstance(data, _StaticMapping) else {}
+
+
+def get_backlight_compensation(
+    self: _owner_types.EzvizClient, serial: str
+) -> BacklightCompensation | None:
+    """Read the supported backlight compensation shape without defaulting to off."""
+    data = _dev_config_object(self, serial, "inverse_mode")
+    mode, enabled, position = data.get("mode"), data.get("enable"), data.get("position")
+    if (
+        type(mode) is not int
+        or mode not in (0, 1)
+        or type(enabled) is not int
+        or enabled not in (0, 1)
+        or type(position) is not int
+        or not 0 <= position <= 5
+    ):
+        return None
+    return {"mode": mode, "enabled": enabled == 1, "position": position}
+
+
+def set_backlight_compensation(
+    self: _owner_types.EzvizClient,
+    serial: str,
+    enabled: bool,
+    *,
+    position: int | None,
+    _owner: _ModuleType,
+) -> bool:
+    """Update the switch, preserving the device's mode and disabled position."""
+    if not isinstance(enabled, bool):
+        raise _owner.PyEzvizError("Backlight compensation enabled must be a boolean")
+    if position is not None and (
+        not enabled or type(position) is not int or not 1 <= position <= 5
+    ):
+        raise _owner.PyEzvizError("Supply a region from 1 to 5 only when enabling compensation")
+    current = self.get_backlight_compensation(serial)
+    if current is None:
+        raise _owner.PyEzvizError("Camera did not report usable backlight compensation settings")
+    if position is not None and current["mode"] != 1:
+        raise _owner.PyEzvizError("Selecting a backlight region requires manual mode")
+    region = current["position"] if position is None else position
+    if enabled and current["mode"] == 1 and region == 0:
+        raise _owner.PyEzvizError("Select a region before enabling manual backlight compensation")
+    self.set_dev_config_kv(
+        serial,
+        1,
+        "inverse_mode",
+        {"mode": current["mode"], "enable": int(enabled), "position": region},
+    )
+    return True
+
+
+def get_display_mode(self: _owner_types.EzvizClient, serial: str) -> int | None:
+    """Read the camera's display preset, if recognized."""
+    mode = _dev_config_object(self, serial, "display_mode").get("mode")
+    return mode if type(mode) is int and mode in (1, 2, 3) else None
 
 
 def set_display_mode(
@@ -356,9 +482,16 @@ def audition_request(
     _owner: _ModuleType,
 ) -> _owner_types.JsonDict:
     """Send an audition request via /v3/devconfig/op."""
-    data = {"deviceSerial": serial, "channelNo": channel, "request": request, "data": payload}
+    fields = {"deviceSerial": serial, "channelNo": channel, "request": request, "data": payload}
+    # The Android audition action puts its inputs in the query. Keep form
+    # encoding for other legacy operations exposed through this generic API.
     json_output = self._request_json(
-        "POST", _owner.API_ENDPOINT_DEVCONFIG_OP, data=data, retry_401=True, max_retries=max_retries
+        "POST",
+        _owner.API_ENDPOINT_DEVCONFIG_OP,
+        params=fields if request == "audition" else None,
+        data=None if request == "audition" else fields,
+        retry_401=True,
+        max_retries=max_retries,
     )
     self._ensure_ok(json_output, "Could not send audition request")
     return json_output
@@ -464,7 +597,25 @@ def _iot_request(  # noqa: PLR0913 -- explicit runtime context plus retained sig
     req = _owner.requests.Request(
         method=method, url=self._url(path), headers=headers, data=data
     ).prepare()
-    resp = self._send_prepared(req, retry_401=True, max_retries=max_retries)
+    if (
+        endpoint == _owner.API_ENDPOINT_IOT_ACTION
+        and domain_id == "IntelligentAPP"
+        and action_id in ("QueryAppFunctionCfgs", "ModifyAppFunctionCfgs")
+    ) or (
+        endpoint == _owner.API_ENDPOINT_IOT_FEATURE
+        and (resource_identifier, local_index) == ("Video", "1")
+        and (domain_id, action_id)
+        in {
+            ("Parking", "ParkingRuleParams"),
+            ("HumanDetection", "LongStayTime"),
+        }
+    ):
+        # Do not replay a guarded edit after its preflight or send session headers to a redirect.
+        resp = self._send_prepared(req, retry_401=False, allow_redirects=False)
+        if 300 <= resp.status_code < 400:
+            raise _owner.PyEzvizError("Unexpected redirect from EZVIZ API")
+    else:
+        resp = self._send_prepared(req, retry_401=True, max_retries=max_retries)
     json_output = self._parse_json(resp)
     if not self._meta_ok(json_output):
         raise _owner.PyEzvizError(f"{error_message}: Got {self._response_summary(json_output)})")
@@ -662,19 +813,14 @@ def set_intelligent_fill_light(
     _owner: _ModuleType,
 ) -> _owner_types.JsonDict:
     """Toggle the intelligent fill light mode via the IoT feature API."""
-    payload = {
-        "value": {
-            "enabled": bool(enabled),
-            "supplementLightSwitchMode": "eventIntelligence" if enabled else "irLight",
-        }
-    }
+    payload = night_fill_light_payload(bool(enabled), "eventIntelligence" if enabled else "irLight")
     body = self._normalize_json_payload(payload)
     return self.set_iot_feature(
         serial,
         resource_identifier="Video",
         local_index=local_index,
-        domain_id="SupplementLightMgr",
-        action_id="ImageSupplementLightModeSwitchParams",
+        domain_id=NIGHT_FILL_LIGHT_DOMAIN,
+        action_id=NIGHT_FILL_LIGHT_PROPERTY,
         value=body,
         max_retries=max_retries,
     )

@@ -6,7 +6,9 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, cast
 
 from custom_components.ezviz_rtsp.pyezvizapi._shared.utils import WILDCARD_STEP, decode_json, first_nested, iter_nested
+from custom_components.ezviz_rtsp.pyezvizapi.devices._app_config import set_intelligent_app_config
 from custom_components.ezviz_rtsp.pyezvizapi.devices.metadata import coerce_bool
+from custom_components.ezviz_rtsp.pyezvizapi.exceptions import PyEzvizError
 
 if TYPE_CHECKING:
     from custom_components.ezviz_rtsp.pyezvizapi.client import EzvizClient
@@ -129,26 +131,34 @@ def iter_intelligent_apps(camera_data: dict[str, Any]) -> Iterator[tuple[str, bo
         intelligent_app = first_nested(
             camera_data, ("FEATURE_INFO", WILDCARD_STEP, "IntelligentAPP")
         )
-    intelligent_app = _decode_mapping(intelligent_app)
-    if intelligent_app is None:
-        return
+    for app_id, enabled in _reported_intelligent_apps(intelligent_app):
+        yield app_id.split("$:$", 1)[0], enabled is True
 
-    downloaded = _decode_mapping(intelligent_app.get("DownloadedAPP"))
-    if downloaded is None:
-        return
 
-    apps = _decode_list(downloaded.get("APP", []))
-    if apps is None:
-        return
+def iter_resource_intelligent_apps(
+    camera_data: dict[str, Any], *, feature_group: str, resource_identifier: str
+) -> Iterator[tuple[str, bool | None]]:
+    """Yield exact app IDs and reported state for one explicit FEATURE_INFO section.
 
+    Feature group and resource keys must come from inventory. Missing or
+    unrecognized enabled values are unknown, not proof of an enabled app.
+    """
+    groups = _decode_mapping(camera_data.get("FEATURE_INFO")) or {}
+    group = _decode_mapping(groups.get(feature_group)) or {}
+    resource = _decode_mapping(group.get(resource_identifier)) or {}
+    yield from _reported_intelligent_apps(resource.get("IntelligentAPP"))
+
+
+def _reported_intelligent_apps(section: Any) -> Iterator[tuple[str, bool | None]]:
+    intelligent_app = _decode_mapping(section) or {}
+    downloaded = _decode_mapping(intelligent_app.get("DownloadedAPP")) or {}
+    apps = _decode_list(downloaded.get("APP")) or []
     for app in apps:
         if not isinstance(app, dict):
             continue
-        raw_app_id = app.get("APPID")
-        if not isinstance(raw_app_id, str):
-            continue
-        base = raw_app_id.split("$:$", 1)[0]
-        yield base, bool(app.get("enabled"))
+        app_id = app.get("APPID")
+        if isinstance(app_id, str) and app_id.strip():
+            yield app_id, coerce_bool(app.get("enabled"))
 
 
 def intelligent_app_enabled(camera_data: dict[str, Any], app_name: str) -> bool:
@@ -164,3 +174,26 @@ def intelligent_app_available(camera_data: dict[str, Any], app_name: str) -> boo
     """Return True if the intelligent app is present in the payload."""
 
     return any(name == app_name for name, _enabled in iter_intelligent_apps(camera_data) or [])
+
+
+def set_app_auto_tracking(
+    client: EzvizClient,
+    serial: str,
+    app_id: str,
+    enabled: bool,
+    *,
+    resource_identifier: str = "Video",
+    local_index: str = "1",
+) -> None:
+    """Set tracking for an app the caller verified is enabled and supports tracking."""
+    if not isinstance(enabled, bool):
+        raise PyEzvizError("App tracking state must be boolean")
+    set_intelligent_app_config(
+        client,
+        serial,
+        app_id,
+        resource_identifier=resource_identifier,
+        local_index=local_index,
+        path="/PTZTrace/AutoTraceSwitch/prop",
+        payload="true" if enabled else "false",
+    )

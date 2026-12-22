@@ -25,7 +25,7 @@
 # named in CHANGELOG.md / README.md, then run `ruff check .` and the tests.
 set -euo pipefail
 
-DEFAULT_VERSION="2.5.1"
+DEFAULT_VERSION="2.9.1"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dest="$here/custom_components/ezviz_rtsp/pyezvizapi"

@@ -93,7 +93,9 @@ DEFAULT_OPTIONS = {
 }
 
 
-def _validate_and_create_auth(data: dict, sms_code: int | None = None) -> dict[str, Any]:
+def _validate_and_create_auth(
+    data: dict, sms_code: str | int | None = None
+) -> dict[str, Any]:
     """Try to login to EZVIZ cloud account and return token.
 
     ``sms_code`` is the verification code EZVIZ sent when the account has
@@ -394,28 +396,30 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             code = str(user_input.get(CONF_MFA, "")).strip()
-            sms_code = int(code) if code.isdigit() else None
-            try:
-                auth_data = await self.hass.async_add_executor_job(
-                    _validate_and_create_auth, self._mfa_data, sms_code
-                )
-            except EzvizAuthVerificationCode:
+            if not code or not code.isascii() or not code.isdigit():
                 errors["base"] = "invalid_mfa"
-            except PyEzvizError:
-                errors["base"] = "invalid_auth"
-            except Exception:
-                _LOGGER.exception("Unexpected exception")
-                return self.async_abort(reason="unknown")
             else:
-                action, data = self._mfa_action, self._mfa_data
-                self._mfa_data = None
-                if action == "reauth":
-                    if (entry := await self._async_cloud_entry()) is None:
-                        return self.async_abort(reason="ezviz_cloud_account_missing")
-                    return self.async_update_reload_and_abort(entry, data=auth_data)
-                return self.async_create_entry(
-                    title=data[CONF_USERNAME], data=auth_data, options=DEFAULT_OPTIONS
-                )
+                try:
+                    auth_data = await self.hass.async_add_executor_job(
+                        _validate_and_create_auth, self._mfa_data, code
+                    )
+                except EzvizAuthVerificationCode:
+                    errors["base"] = "invalid_mfa"
+                except PyEzvizError:
+                    errors["base"] = "invalid_auth"
+                except Exception:
+                    _LOGGER.exception("Unexpected exception")
+                    return self.async_abort(reason="unknown")
+                else:
+                    action, data = self._mfa_action, self._mfa_data
+                    self._mfa_data = None
+                    if action == "reauth":
+                        if (entry := await self._async_cloud_entry()) is None:
+                            return self.async_abort(reason="ezviz_cloud_account_missing")
+                        return self.async_update_reload_and_abort(entry, data=auth_data)
+                    return self.async_create_entry(
+                        title=data[CONF_USERNAME], data=auth_data, options=DEFAULT_OPTIONS
+                    )
 
         return self.async_show_form(
             step_id="mfa",

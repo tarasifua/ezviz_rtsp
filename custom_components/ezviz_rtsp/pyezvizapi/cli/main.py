@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 from custom_components.ezviz_rtsp.pyezvizapi.cli import arguments as _cli_arguments
 from custom_components.ezviz_rtsp.pyezvizapi.cli.commands.lan import handle_lan
 from custom_components.ezviz_rtsp.pyezvizapi.cli.commands.recording_batch import handle_recordings
+from custom_components.ezviz_rtsp.pyezvizapi.cli.auth import login_with_verification
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.token_store import save_private_token
 from custom_components.ezviz_rtsp.pyezvizapi.devices.camera import EzvizCamera
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.cas import CasDeviceSession, EzvizCAS
@@ -41,11 +42,11 @@ from custom_components.ezviz_rtsp.pyezvizapi.streaming.cloud.bootstrap import (
 )
 from custom_components.ezviz_rtsp.pyezvizapi.constants import (
     MAX_RETRIES,
-    PROFILE as PUSH_PROFILE,
     BatteryCameraWorkMode,
     DefenseModeType,
     DeviceSwitchType,
 )
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.identity import has_channel99_login
 from custom_components.ezviz_rtsp.pyezvizapi.exceptions import EzvizAuthVerificationCode, EzvizNoMediaError, PyEzvizError
 from custom_components.ezviz_rtsp.pyezvizapi.streaming.local.hcnetsdk.api import (
     HCNETSDK_COMMAND_PORT_CONTROL_FAMILY,
@@ -225,6 +226,9 @@ def _login(
     token: dict[str, Any] | None = None,
     *,
     require_service_urls: bool = False,
+    mfa_channel: str | None = None,
+    mfa_account: str | None = None,
+    mfa_country_code: str | None = None,
 ) -> None:
     """Login only when the saved token cannot satisfy the selected action."""
     if (
@@ -237,20 +241,18 @@ def _login(
     if not (client.account and client.password) and not _token_has_refresh_session(token):
         return
 
-    logged_in = False
     if client.account and client.password:
-        try:
-            client.login()
-        except EzvizAuthVerificationCode:
-            mfa_code = input("MFA code required, please input MFA code.\n")
-            try:
-                code_int = int(mfa_code.strip())
-            except ValueError:
-                code_int = None
-            client.login(sms_code=code_int)
-        logged_in = True
-
-    if not logged_in:
+        if mfa_country_code is not None:
+            client.get_mfa_channels(mfa_country_code)
+        login_with_verification(
+            client.login,
+            mfa_channel=mfa_channel,
+            mfa_account=mfa_account,
+            fetch_captcha=client.get_captcha,
+            send_mfa=client.send_mfa_code,
+            cancel_captcha=client.cancel_captcha,
+        )
+    else:
         client.login()
 
     if require_service_urls:
@@ -1564,10 +1566,13 @@ def main(argv: list[str] | None = None) -> int:
             _LOGGER.error("%s", exp)
             return 1
 
+    brand_options = {"brand": args.brand} if args.brand is not None else {}
     client: EzvizClient | None = None
     if _save_clip_can_run_without_cloud_credentials(args):
         try:
-            client = EzvizClient(args.username, args.password, args.region, token=token)
+            client = EzvizClient(
+                args.username, args.password, args.region, token=token, **brand_options
+            )
             return _handle_save(args, client)
         except PyEzvizError as exp:
             _LOGGER.error("%s", exp)
@@ -1580,22 +1585,18 @@ def main(argv: list[str] | None = None) -> int:
         _LOGGER.error("Provide --token-file (existing) or --username/--password")
         return 2
 
-    persist = (
-        args.save_token
-        or args.action == "mqtt"
-        or bool(token and token.get("push_profile") == PUSH_PROFILE)
-    )
-
     def save(snapshot: dict[str, Any]) -> None:
         _save_token_file(args.token_file, snapshot)
 
     try:
+        persist = args.save_token or args.action == "mqtt" or has_channel99_login(token or {})
         client = EzvizClient(
             args.username,
             args.password,
             args.region,
             token=token,
             on_token_updated=save if persist else None,
+            **brand_options,
         )
         if args.action == "mqtt":
             return _handle_mqtt(args, client)
@@ -1603,6 +1604,9 @@ def main(argv: list[str] | None = None) -> int:
             client,
             token,
             require_service_urls=_action_requires_service_urls(args),
+            mfa_channel=args.mfa_channel,
+            mfa_account=args.mfa_account,
+            mfa_country_code=args.mfa_country_code,
         )
         if args.save_token:
             save(client.export_token())

@@ -9,6 +9,8 @@ module must still affect dependent operations. No copied hook snapshots.
 from __future__ import annotations
 
 from collections.abc import Mapping as _StaticMapping
+from ipaddress import IPv4Address
+from struct import Struct
 from types import ModuleType as _ModuleType
 from typing import TYPE_CHECKING
 
@@ -663,6 +665,9 @@ def ezviz_lan_ntp_config(
     )
 
 
+_NET_LINK = Struct(">IHH6s")
+
+
 def ezviz_lan_net_config_v30(
     data: bytes | bytearray | memoryview, *, _owner: _ModuleType
 ) -> _owner_types.EzvizLanNetConfigV30:
@@ -672,90 +677,40 @@ def ezviz_lan_net_config_v30(
         raise _owner.PyEzvizError("EZVIZ LAN net config response is too short")
     _declared_size, effective_size = _owner._hcnetsdk_config_declared_size(raw, "net config")
     raw = raw[:effective_size]
-    if len(raw) < _owner.HCNETSDK_NETCFG_V30_MIN_SIZE:
-        raise _owner.PyEzvizError("EZVIZ LAN net config declared size is too small")
-    ethernet: list[_owner_types.EzvizLanNetInterfaceConfig] = []
-    offset = _owner.HCNETSDK_NETCFG_V30_ETHERNET_OFFSET
-    for _ in range(_owner.HCNETSDK_NETCFG_V30_ETHERNET_COUNT):
-        entry = raw[offset : offset + _owner.HCNETSDK_NETCFG_V30_ETHERNET_SIZE]
+    if effective_size != 492:
+        raise _owner.PyEzvizError("Unsupported EZVIZ LAN net config layout")
+
+    def ipv4(offset: int) -> str:
+        value = int.from_bytes(raw[offset : offset + 4], "little")
+        return str(IPv4Address(value)) if value else ""
+
+    ethernet = []
+    # Two packed 64-byte slots. Each address occupies a 24-byte block;
+    # only its first DWORD is IPv4. Numeric link fields use network byte order.
+    for offset in (4, 68):
+        interface, port, mtu, mac = _NET_LINK.unpack_from(raw, offset + 48)
         ethernet.append(
             _owner.EzvizLanNetInterfaceConfig(
-                ip_address=_owner._fixed_ipv4_text(entry[: _owner.HCNETSDK_NETCFG_V30_IP_SIZE]),
-                subnet_mask=_owner._fixed_ipv4_text(
-                    entry[
-                        _owner.HCNETSDK_NETCFG_V30_IP_SIZE : _owner.HCNETSDK_NETCFG_V30_IP_SIZE * 2
-                    ]
-                ),
-                net_interface=int.from_bytes(
-                    entry[
-                        _owner.HCNETSDK_NETCFG_V30_ETHERNET_NET_INTERFACE_OFFSET : _owner.HCNETSDK_NETCFG_V30_ETHERNET_NET_INTERFACE_OFFSET
-                        + 4
-                    ],
-                    "big",
-                ),
-                port=int.from_bytes(
-                    entry[
-                        _owner.HCNETSDK_NETCFG_V30_ETHERNET_PORT_OFFSET : _owner.HCNETSDK_NETCFG_V30_ETHERNET_PORT_OFFSET
-                        + 2
-                    ],
-                    "big",
-                ),
-                mtu=int.from_bytes(
-                    entry[
-                        _owner.HCNETSDK_NETCFG_V30_ETHERNET_MTU_OFFSET : _owner.HCNETSDK_NETCFG_V30_ETHERNET_MTU_OFFSET
-                        + 2
-                    ],
-                    "big",
-                ),
-                mac_address=_owner._mac_address_text(
-                    entry[
-                        _owner.HCNETSDK_NETCFG_V30_ETHERNET_MAC_OFFSET : _owner.HCNETSDK_NETCFG_V30_ETHERNET_MAC_OFFSET
-                        + 6
-                    ]
-                ),
+                ip_address=ipv4(offset),
+                subnet_mask=ipv4(offset + 24),
+                net_interface=interface,
+                port=port,
+                mtu=mtu,
+                mac_address=_owner._mac_address_text(mac),
             )
         )
-        offset += _owner.HCNETSDK_NETCFG_V30_ETHERNET_SIZE
+
+    # byIpResolver is a 64-byte textual resolver address (IP or domain).
+    resolver = raw[268:332].split(b"\0", 1)[0]
     return _owner.EzvizLanNetConfigV30(
         declared_size=effective_size,
         ethernet=tuple(ethernet),
-        manage_host_ip=_owner._fixed_ipv4_text(
-            raw[
-                _owner.HCNETSDK_NETCFG_V30_MANAGE_HOST_IP_OFFSET : _owner.HCNETSDK_NETCFG_V30_MANAGE_HOST_IP_OFFSET
-                + _owner.HCNETSDK_NETCFG_V30_IP_SIZE
-            ]
-        ),
-        manage_host_port=int.from_bytes(
-            raw[
-                _owner.HCNETSDK_NETCFG_V30_MANAGE_HOST_PORT_OFFSET : _owner.HCNETSDK_NETCFG_V30_MANAGE_HOST_PORT_OFFSET
-                + 2
-            ],
-            "big",
-        ),
-        ip_server_ip=_owner._fixed_ipv4_text(
-            raw[
-                _owner.HCNETSDK_NETCFG_V30_IP_SERVER_OFFSET : _owner.HCNETSDK_NETCFG_V30_IP_SERVER_OFFSET
-                + _owner.HCNETSDK_NETCFG_V30_IP_SIZE
-            ]
-        ),
-        multicast_ip=_owner._fixed_ipv4_text(
-            raw[
-                _owner.HCNETSDK_NETCFG_V30_MULTICAST_IP_OFFSET : _owner.HCNETSDK_NETCFG_V30_MULTICAST_IP_OFFSET
-                + _owner.HCNETSDK_NETCFG_V30_IP_SIZE
-            ]
-        ),
-        gateway_ip=_owner._fixed_ipv4_text(
-            raw[
-                _owner.HCNETSDK_NETCFG_V30_GATEWAY_IP_OFFSET : _owner.HCNETSDK_NETCFG_V30_GATEWAY_IP_OFFSET
-                + _owner.HCNETSDK_NETCFG_V30_IP_SIZE
-            ]
-        ),
-        nfs_ip=_owner._fixed_ipv4_text(
-            raw[
-                _owner.HCNETSDK_NETCFG_V30_NFS_IP_OFFSET : _owner.HCNETSDK_NETCFG_V30_NFS_IP_OFFSET
-                + _owner.HCNETSDK_NETCFG_V30_IP_SIZE
-            ]
-        ),
+        manage_host_ip=ipv4(180),
+        manage_host_port=int.from_bytes(raw[208:210], "big"),
+        ip_server_ip=resolver.decode("ascii") if all(32 < b < 127 for b in resolver) else "",
+        multicast_ip=ipv4(340),
+        gateway_ip=ipv4(364),
+        nfs_ip="",  # No NFS address in this network record.
         raw=raw,
     )
 
@@ -1761,12 +1716,33 @@ def ezviz_lan_video_pic_ability(
         root = _owner.ET.fromstring(_owner._device_ability_response_text(response))
     except _owner.ET.ParseError as err:
         raise _owner.PyEzvizError("Invalid EZVIZ LAN video-picture ability XML") from err
+    if _owner._xml_local_name(root).lower() != "videopicability":
+        raise _owner.PyEzvizError("Expected a VideoPicAbility document")
+    channels = _owner._xml_children(root, "channelNO")
+    if len(channels) > 1 or (channels and not (channels[0].text or "").strip()):
+        raise _owner.PyEzvizError("Ambiguous channel in video-picture ability")
+    # Absent bounds are unknown, not zero. This legacy record uses codes 0..5.
+    levels = ("0", "1", "2", "3", "4", "5")
+    low = _owner._xml_attr(root, "sensitivityLevel", "min", parent="MotionDetection")
+    high = _owner._xml_attr(root, "sensitivityLevel", "max", parent="MotionDetection")
+    sensitivity_range = (
+        (int(low), int(high))
+        if low is not None and high is not None and low in levels and high in levels and low <= high
+        else None
+    )
+    slot_text = _owner._xml_descendant_text(root, "alarmTime", parent="MotionDetection")
     return _owner.EzvizLanVideoPicAbility(
-        channel_no=_owner._xml_descendant_text(root, "channelNO"),
-        channel_name_enabled=_owner._xml_descendant_bool_text(
-            root, "enabled", parent="ChannelName", default=False
-        ),
-        week_enabled=_owner._xml_descendant_bool_text(root, "enabled", parent="Week"),
+        motion_alarm_slots_per_day=int(slot_text)
+        if slot_text is not None and slot_text in ("1", "2", "3", "4", "5", "6", "7", "8")
+        else None,
+        motion_sensitivity_range=sensitivity_range,
+        channel_no=_owner._xml_child_text(root, ("channelNO",)),
+        channel_name_enabled=(
+            _owner._xml_child_text(root, ("OSD", "ChannelName", "enabled")) or ""
+        ).lower()
+        == "true",
+        week_enabled=(_owner._xml_child_text(root, ("OSD", "Week", "enabled")) or "").lower()
+        == "true",
         osd_type_options=_owner._xml_attr(root, "OSDType", "opt", parent="OSD"),
         osd_attribute_options=_owner._xml_attr(root, "OSDAttrib", "opt", parent="OSD"),
         osd_hour_type_options=_owner._xml_attr(root, "OSDHourType", "opt", parent="OSD"),
@@ -1793,6 +1769,9 @@ def ezviz_lan_ipc_front_parameter_ability(
     field_root = _owner._ipc_front_parameter_field_root(root)
     return _owner.EzvizLanIpcFrontParameterAbility(
         has_camera_para=_owner._xml_local_name(root).lower() == "camerapara",
+        wdr_mode_range=_owner._xml_child_text(field_root, ("WDR", "WDREnabled", "Range")),
+        wdr_level_1_range=_owner._xml_child_int_range(field_root, ("WDR", "WDRLevel1")),
+        hue_level_range=_owner._xml_child_int_range(field_root, ("HueLevel",)),
         power_line_frequency_mode_range=_owner._xml_child_text(
             field_root, ("PowerLineFrequencyMode", "Range")
         ),
@@ -1986,6 +1965,38 @@ def hcnetsdk_device_ability_command_port_template(
         addend=addend,
         addend_delta=addend_delta,
         name=name or _owner.HCNETSDK_GET_DEVICE_ABILITY,
+    )
+
+
+def hcnetsdk_ptz_control_command_port_body_tail(
+    request: _owner_types.HcNetSdkPtzControlRequest, *, _owner: _ModuleType
+) -> bytes:
+    """Return the command-port tail for ``NET_DVR_PTZControlWithSpeed_Other``.
+
+    Observed tail: channel, command and speed as big-endian 32-bit words. The
+    native ``dwStop`` flag has no word of its own: a stop is sent as the signed
+    command ``-(command + 1)``, so left (23) stops with -24 (``0xffffffe8``).
+    """
+    request.to_native_args_hint()
+    command = -(request.command + 1) if request.stop else request.command
+    try:
+        return (
+            int(request.channel).to_bytes(4, "big")
+            + int(command).to_bytes(4, "big", signed=True)
+            + int(request.speed).to_bytes(4, "big")
+        )
+    except OverflowError as err:
+        raise _owner.PyEzvizError("HCNetSDK PTZ control value out of range") from err
+
+
+def hcnetsdk_ptz_control_command_port_template(
+    request: _owner_types.HcNetSdkPtzControlRequest, *, _owner: _ModuleType
+) -> _owner_types.HcNetSdkCommandPortControlTemplate:
+    """Return a generated command-port template for one PTZ start or stop."""
+    return _owner.HcNetSdkCommandPortControlTemplate(
+        command_id=_owner.HCNETSDK_COMMAND_PORT_PTZ_CONTROL_COMMAND_ID,
+        body_tail=_owner.hcnetsdk_ptz_control_command_port_body_tail(request),
+        name=_owner.HCNETSDK_PTZ_CONTROL_WITH_SPEED_OTHER,
     )
 
 

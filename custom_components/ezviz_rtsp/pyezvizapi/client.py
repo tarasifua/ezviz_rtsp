@@ -36,13 +36,41 @@ urlunsplit = _compat_module_1.urlunsplit
 from uuid import uuid4
 import zlib
 
+from urllib.parse import quote
+
 import requests
 
 from custom_components.ezviz_rtsp.pyezvizapi.cloud import responses as _api_response
 from custom_components.ezviz_rtsp.pyezvizapi.devices import factory as device_factory
+from custom_components.ezviz_rtsp.pyezvizapi.devices.observation import power_state
+from custom_components.ezviz_rtsp.pyezvizapi.devices.payload import switch_rows
 from custom_components.ezviz_rtsp.pyezvizapi.devices.snapshot import DevicePollOptions, DeviceSnapshot
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.operations import snapshot as _snapshot_ops
-from custom_components.ezviz_rtsp.pyezvizapi.cloud.auth import refresh_credentials
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.auth_http import auth_http_response
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.auth import (
+    encrypt_login_password,
+    fetch_login_public_key,
+    install_login_credentials,
+    refresh_credentials,
+)
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.challenges import (
+    CaptchaChallenge,
+    CaptchaState,
+    MfaChannel,
+    MAX_CAPTCHA_IMAGE_BYTES,
+    _CaptchaContext,
+    _CaptchaPurpose,
+    PHONE_CHANNELS,
+    parse_channels,
+)
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.identity import Brand, channel99_profile, has_channel99_login, resolve_brand
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.login import (
+    LoginVerification,
+    _MfaChannelPolicy,
+    login_error,
+    verification_code,
+    verification_request_error,
+)
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.budget import budgeted_http_call
 from custom_components.ezviz_rtsp.pyezvizapi.push.longlink.profile import (
     current_session_header,
@@ -51,17 +79,21 @@ from custom_components.ezviz_rtsp.pyezvizapi.push.longlink.profile import (
     session_header_for_token,
     synchronize_http_headers,
 )
-from custom_components.ezviz_rtsp.pyezvizapi.cloud.pagination import collect_pagelist
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.pagination import collect_pagelist, validate_device_inventory_page
 import custom_components.ezviz_rtsp.pyezvizapi.cloud.deadline as _compat_module_2
 
 bounded_request_timeout = _compat_module_2.bounded_request_timeout
 request_budget_lock = _compat_module_2.request_budget_lock
+request_deadline = _compat_module_2.request_deadline
 import custom_components.ezviz_rtsp.pyezvizapi.cloud.token as _compat_module_3
 
 ClientToken = _compat_module_3.ClientToken
 validate_feature_code = _compat_module_3.validate_feature_code
 import custom_components.ezviz_rtsp.pyezvizapi.cloud.endpoints as _compat_module_4
 
+API_ENDPOINT_CAPTCHA = _compat_module_4.API_ENDPOINT_CAPTCHA
+API_ENDPOINT_MFA_CHANNELS = _compat_module_4.API_ENDPOINT_MFA_CHANNELS
+API_ENDPOINT_SEND_CODE_CHANNEL = _compat_module_4.API_ENDPOINT_SEND_CODE_CHANNEL
 API_ENDPOINT_2FA_VALIDATE_POST_AUTH = _compat_module_4.API_ENDPOINT_2FA_VALIDATE_POST_AUTH
 API_ENDPOINT_ALARM_DEVICE_CHIME = _compat_module_4.API_ENDPOINT_ALARM_DEVICE_CHIME
 API_ENDPOINT_ALARM_GET_WHISTLE_STATUS_BY_CHANNEL = (
@@ -123,6 +155,7 @@ API_ENDPOINT_IOT_FEATURE_PRODUCT_VOICE_CONFIG = (
 )
 API_ENDPOINT_IOT_VIRTUAL_BIND = _compat_module_4.API_ENDPOINT_IOT_VIRTUAL_BIND
 API_ENDPOINT_LOGIN = _compat_module_4.API_ENDPOINT_LOGIN
+API_ENDPOINT_LOGIN_V6 = _compat_module_4.API_ENDPOINT_LOGIN_V6
 API_ENDPOINT_LOGOUT = _compat_module_4.API_ENDPOINT_LOGOUT
 API_ENDPOINT_MANAGED_DEVICE_BASE = _compat_module_4.API_ENDPOINT_MANAGED_DEVICE_BASE
 API_ENDPOINT_OFFLINE_NOTIFY = _compat_module_4.API_ENDPOINT_OFFLINE_NOTIFY
@@ -210,6 +243,7 @@ DeviceSwitchType = _compat_module_8.DeviceSwitchType
 from custom_components.ezviz_rtsp.pyezvizapi.exceptions import (
     DeviceException,
     EzvizAuthTokenExpired,
+    EzvizLoginError,
     EzvizAuthVerificationCode,
     EzvizNoMediaError,
     HTTPError,
@@ -771,6 +805,8 @@ class EzvizClient:
         *,
         on_token_updated: Callable[[dict[str, Any]], None] | None = None,
         feature_code: str | None = None,
+        login_api: Literal["v5", "v6"] = "v6",
+        brand: Brand | None = None,
     ) -> None:
         """Initialize the client, optionally with an application-persisted identity.
 
@@ -778,9 +814,18 @@ class EzvizClient:
         When omitted the historical MAC-derived identity is retained. Applications
         must persist their chosen identity before first login and provide it again
         with saved credentials; tokens never implicitly override this selection.
+        Use ``brand="beansview"`` for a new Beans View account login. Saved
+        tokens remember their brand; unmarked tokens keep their EZVIZ identity.
         """
+        if login_api not in ("v5", "v6"):
+            raise PyEzvizError("login_api must be v5 or v6")
+        selected_brand = resolve_brand(token or {}, brand)
+        self._login_api = login_api
+        self._login_verification = LoginVerification()
+        self._captcha_state = CaptchaState()
+        self._mfa_channel_policy = _MfaChannelPolicy()
         self._feature_code = _resolve_feature_code(feature_code, FEATURE_CODE)
-        validate_feature_code(token or {}, feature_code=self._feature_code)
+        _compat_module_3.validate_login_identity(token or {}, feature_code=self._feature_code)
         self._token_lock = RLock()
         self._on_token_updated = on_token_updated
         self.account = account
@@ -795,6 +840,8 @@ class EzvizClient:
                 "api_url": url,
             },
         )
+        if selected_brand == "beansview":
+            self._token = {**self._token, "brand": selected_brand}
         self._session = requests.session()
         synchronize_http_headers(
             self._session.headers,
@@ -809,6 +856,8 @@ class EzvizClient:
         self._smart_plugs: dict[str, Any] = {}
         self._detectors: dict[str, Any] = {}
         self._inventory_lock = RLock()
+        self._audio_config_lock = RLock()
+        self._battery_config_lock = RLock()
         self._device_snapshot: DeviceSnapshot | None = None
         self.mqtt_client: MQTTClient | None = None
         self._debug_request_counters: dict[str, int] = {}
@@ -828,39 +877,100 @@ class EzvizClient:
             if self._on_token_updated is not None:
                 self._on_token_updated(deepcopy(dict(self._token)))
 
-    def _restore_push_login(self, previous: dict[str, Any], user: dict[str, Any]) -> None:
-        if previous.get("push_profile") != PUSH_PROFILE:
-            return
-        self._token["push_profile"] = PUSH_PROFILE
-        self._token["user_id"] = str(user["userId"])
-        if previous.get("user_id") != self._token["user_id"]:
-            self._token.pop("push_state", None)
+    def _login_credentials(self) -> tuple[str, str | None]:
+        """Use v6 by default; legacy v5 is explicit, never a network-error fallback."""
+        if self._login_api == "v5" or not self.password:
+            return API_ENDPOINT_LOGIN, self.password
+        public_key = fetch_login_public_key(
+            self._session, self._token["api_url"], bounded_request_timeout(self._timeout)
+        )
+        return API_ENDPOINT_LOGIN_V6, encrypt_login_password(public_key, self.password)
 
-    def _login(self, smscode: int | None = None) -> JsonDict:
-        """Login to Ezviz API."""
-        # Region code to url.
-        if len(self._token["api_url"].split(".")) == 1:
-            self._token["api_url"] = "apii" + self._token["api_url"] + ".ezvizlife.com"
+    def _login(
+        self,
+        smscode: str | int | None = None,
+        *,
+        request_mfa: bool = True,
+        image_code: str | None = None,
+    ) -> JsonDict:
+        """Try the initial region and at most two regional redirects; never recurse."""
+        smscode = verification_code(smscode)
+        self._normalize_auth_region()
 
-        push_enabled = self._token.get("push_profile") == PUSH_PROFILE
-        previous_push = dict(self._token)
+        for redirects in range(3):
+            json_result = (
+                self._post_login(smscode)
+                if image_code is None
+                else self._post_login(smscode, image_code=image_code)
+            )
+            code = self._meta_code(json_result)
+            if code == 200:
+                session_id = install_login_credentials(
+                    cast(dict[str, Any], self._token), json_result, feature_code=self.feature_code
+                )
+                self._login_verification = LoginVerification(
+                    channel=self._login_verification.channel,
+                )
+                self._captcha_state.clear()
+                synchronize_http_headers(
+                    self._session.headers,
+                    profile_for_token(self._token),
+                    session_id,
+                    scope="session",
+                    feature_code=self.feature_code,
+                )
+                self._notify_token_updated()
+
+                self._token["service_urls"] = self.get_service_urls()
+                self._notify_token_updated()
+
+                return cast(dict[Any, Any], self._token)
+
+            if code == 1100:
+                if redirects == 2:
+                    break
+                area = _api_response.object_section(json_result, "loginArea", required=True)
+                domain = area.get("apiDomain")
+                if not isinstance(domain, str) or not domain:
+                    raise PyEzvizError("Invalid login region")
+                self._token["api_url"] = domain
+                self._captcha_state.clear()
+                if image_code is not None:
+                    raise EzvizLoginError(
+                        "Login region changed; fetch a new CAPTCHA in this region.",
+                        reason="captcha_region_changed",
+                        code=1100,
+                    )
+                continue
+            if code == 6002:
+                self._handle_login_challenge(json_result, smscode, request_mfa=request_mfa)
+            raise self._login_error(json_result)
+
+        raise EzvizLoginError(
+            "Login region redirect limit reached", reason="region_redirect_limit", code=1100
+        )
+
+    def _post_login(self, smscode: str | None, *, image_code: str | None = None) -> JsonDict:
+        """Construct one regional credential request, including a freshly fetched key."""
+        endpoint, password = self._login_credentials()
         payload = {
             "account": self.account,
-            "password": self.password,
+            "password": password,
             "featureCode": self.feature_code,
-            "msgType": "3" if smscode else "0",
-            "bizType": "TERMINAL_BIND" if smscode else "",
-            "cuName": "SGFzc2lv",  # hassio base64 encoded
+            "msgType": str(self._login_verification.login_channel) if smscode is not None else "0",
+            "bizType": "TERMINAL_BIND" if smscode is not None else "",
+            "cuName": _compat_module_8.TERMINAL_NAME_B64,
             "smsCode": smscode,
         }
 
-        if push_enabled:
-            payload.update(ANDROID_PROFILE.registration)
+        if image_code is not None:
+            payload["imageCode"] = image_code
+        payload.update(profile_for_token(self._token).registration)
         try:
             req = budgeted_http_call(
                 self._session,
                 "post",
-                url=f"https://{self._token['api_url']}{API_ENDPOINT_LOGIN}",
+                url=f"https://{self._token['api_url']}{endpoint}",
                 allow_redirects=False,
                 data=payload,
                 timeout=bounded_request_timeout(self._timeout),
@@ -874,64 +984,56 @@ class EzvizClient:
         except requests.HTTPError as err:
             raise HTTPError from err
 
-        json_result = self._parse_json(req)
+        return self._parse_json(req)
 
-        if json_result["meta"]["code"] == 200:
-            session_id = str(json_result["loginSession"]["sessionId"])
-            self._token.update(
-                {
-                    "session_id": session_id,
-                    "rf_session_id": str(json_result["loginSession"]["rfSessionId"]),
-                    "username": str(json_result["loginUser"]["username"]),
-                    "api_url": str(json_result["loginArea"]["apiDomain"]),
-                    "feature_code": self.feature_code,
-                }
-            )
-            synchronize_http_headers(
-                self._session.headers,
-                profile_for_token(self._token),
-                session_id,
-                scope="session",
-                feature_code=self.feature_code,
-            )
-            # A fresh login may change profile/region. Never persist old discovery
-            # alongside new credentials: a failed lookup must be retried on resume.
-            self._token.pop("service_urls", None)
-            self._restore_push_login(cast(dict[str, Any], previous_push), json_result["loginUser"])
-            self._notify_token_updated()
-
-            self._token["service_urls"] = self.get_service_urls()
-            self._notify_token_updated()
-
-            return cast(dict[Any, Any], self._token)
-
-        if json_result["meta"]["code"] == 1100:
-            self._token["api_url"] = json_result["loginArea"]["apiDomain"]
-            _LOGGER.warning(
-                "Region_incorrect: serial=%s code=%s msg=%s",
-                "unknown",
-                1100,
-                self._token["api_url"],
-            )
-            return self.login(sms_code=smscode)
-
-        if json_result["meta"]["code"] == 1012:
-            raise PyEzvizError("The MFA code is invalid, please try again.")
-
-        if json_result["meta"]["code"] == 1013:
-            raise PyEzvizError("Incorrect Username.")
-
-        if json_result["meta"]["code"] == 1014:
-            raise PyEzvizError("Incorrect Password.")
-
-        if json_result["meta"]["code"] == 1015:
-            raise PyEzvizError("The user is locked.")
-
-        if json_result["meta"]["code"] == 6002:
+    def _handle_login_challenge(
+        self, result: JsonDict, smscode: str | None, *, request_mfa: bool
+    ) -> None:
+        """Update challenge state and explicitly perform an eligible initial request."""
+        state = self._login_verification
+        state.update(result)
+        destination = state.destination(self.account)
+        if smscode is None and request_mfa and not state.sent and destination:
             self.send_mfa_code()
-            raise EzvizAuthVerificationCode("MFA enabled on account. Please retry with code.")
+            state.mark_sent(destination)
 
-        raise PyEzvizError(f"Login error: {self._response_summary(json_result)}")
+    def _login_error(self, result: JsonDict) -> EzvizLoginError:
+        """Classify a response and snapshot MFA diagnostics without any I/O or state changes."""
+        code = self._meta_code(result)
+        state = self._login_verification
+        if code == 6002:
+            if state.channel in PHONE_CHANNELS and not state.destination(self.account):
+                reason, message = state.contact_error()
+                return EzvizAuthVerificationCode(
+                    message,
+                    reason=reason,
+                    code=6002,
+                    available_channels=state.available_channels(
+                        self._token["api_url"], self._mfa_channel_policy
+                    ),
+                )
+            return EzvizAuthVerificationCode(
+                "MFA verification required. Retry with the code or explicitly request one.",
+                code=6002,
+                code_sent=state.code_sent(self.account),
+                available_channels=state.available_channels(
+                    self._token["api_url"], self._mfa_channel_policy
+                ),
+                reason="security_verification_required"
+                if state.app_required
+                else "verification_required",
+            )
+        error = login_error(code, result)
+        if isinstance(error, EzvizAuthVerificationCode):
+            error.code_sent = state.code_sent(self.account)
+            error.available_channels = state.available_channels(
+                self._token["api_url"], self._mfa_channel_policy
+            )
+        if error is not None:
+            return error
+        return EzvizLoginError(
+            f"Login error: {self._response_summary(result)}", reason="login_failed", code=code
+        )
 
     # ---- Internal HTTP helpers -------------------------------------------------
 
@@ -941,9 +1043,10 @@ class EzvizClient:
         url: str,
         *,
         params: JsonDict | None = None,
-        data: JsonDict | str | None = None,
-        json_body: JsonDict | None = None,
+        data: JsonDict | str | Callable[[], JsonDict] | None = None,
+        json_body: JsonDict | list[Any] | None = None,
         retry_401: bool = True,
+        allow_redirects: bool = True,
         max_retries: int = 0,
     ) -> requests.Response:
         """Perform an HTTP request with optional 401 retry via re-login.
@@ -969,9 +1072,11 @@ class EzvizClient:
                     method=method,
                     url=url,
                     params=params,
-                    data=data,
+                    # Session-bound forms must be rebuilt under the lock on every attempt.
+                    data=data() if callable(data) else data,
                     json=json_body,
                     timeout=bounded_request_timeout(self._timeout),
+                    **({} if allow_redirects else {"allow_redirects": False}),
                 )
             req.raise_for_status()
         except requests.HTTPError as err:
@@ -990,6 +1095,7 @@ class EzvizClient:
                     json_body=json_body,
                     retry_401=retry_401,
                     max_retries=max_retries + 1,
+                    **({} if allow_redirects else {"allow_redirects": False}),
                 )
             raise HTTPError from err
         else:
@@ -1040,13 +1146,9 @@ class EzvizClient:
         Accepts both API styles: new (meta.code == 200) and legacy (resultCode == 0).
         """
         if not self._is_ok(payload):
-            if _LOGGER.isEnabledFor(logging.DEBUG):
-                _LOGGER.debug(
-                    "API error detected (%s): %s",
-                    message,
-                    self._response_summary(payload),
-                )
-            raise PyEzvizError(f"{message}: {self._response_summary(payload)}")
+            error = _api_response.rejection(payload, message)
+            _LOGGER.debug("API error detected: %s", error)
+            raise error
 
     _response_summary = staticmethod(_api_response.response_summary)
 
@@ -1056,6 +1158,7 @@ class EzvizClient:
         *,
         retry_401: bool = True,
         max_retries: int = 0,
+        allow_redirects: bool = True,
     ) -> requests.Response:
         """Send a prepared request with optional 401 retry.
 
@@ -1082,6 +1185,7 @@ class EzvizClient:
                     self._session,
                     "send",
                     request=prepared,
+                    **({} if allow_redirects else {"allow_redirects": False}),
                     timeout=bounded_request_timeout(self._timeout),
                 )
             req.raise_for_status()
@@ -1091,7 +1195,10 @@ class EzvizClient:
                     raise HTTPError from err
                 self.login()
                 return self._send_prepared(
-                    prepared, retry_401=retry_401, max_retries=max_retries + 1
+                    prepared,
+                    retry_401=retry_401,
+                    max_retries=max_retries + 1,
+                    allow_redirects=allow_redirects,
                 )
             raise HTTPError from err
         return req
@@ -1108,9 +1215,10 @@ class EzvizClient:
         path: str,
         *,
         params: JsonDict | None = None,
-        data: JsonDict | str | None = None,
-        json_body: JsonDict | None = None,
+        data: JsonDict | str | Callable[[], JsonDict] | None = None,
+        json_body: JsonDict | list[Any] | None = None,
         retry_401: bool = True,
+        allow_redirects: bool = True,
         max_retries: int = 0,
     ) -> JsonDict:
         """Perform request and parse JSON in one step."""
@@ -1123,18 +1231,45 @@ class EzvizClient:
                 json_body=json_body,
                 retry_401=retry_401,
                 max_retries=max_retries,
+                **({} if allow_redirects else {"allow_redirects": False}),
             )
+        if not allow_redirects and 300 <= resp.status_code < 400:
+            raise PyEzvizError("Unexpected redirect from EZVIZ API")
         payload = self._parse_json(resp)
         if _LOGGER.isEnabledFor(logging.DEBUG):
             _LOGGER.debug(
-                "JSON %s %s -> status=%s meta=%s keys=%s",
+                "JSON %s %s -> status=%s meta=%s fields=%d",
                 method,
                 path,
                 resp.status_code,
                 self._response_code(payload),
-                ", ".join(sorted(payload.keys())),
+                len(payload),
             )
         return payload
+
+    def _request_control_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        message: str,
+        params: JsonDict | None = None,
+        data: JsonDict | None = None,
+        json_body: JsonDict | None = None,
+    ) -> JsonDict:
+        """Send a v3 editor request once, on-origin; only meta.code acknowledges it."""
+        result = self._request_json(
+            method,
+            path,
+            params=params,
+            data=data,
+            json_body=json_body,
+            retry_401=False,
+            allow_redirects=False,
+        )
+        if not self._meta_ok(result):
+            raise _api_response.rejection(result, message)
+        return result
 
     def _retry_json(
         self,
@@ -1171,21 +1306,176 @@ class EzvizClient:
                 )
         raise PyEzvizError(f"{log}: exceeded retries")
 
-    def send_mfa_code(self) -> bool:
-        """Send verification code."""
-        json_output = self._request_json(
-            "POST",
-            API_ENDPOINT_SEND_CODE,
-            data={"from": self.account, "bizType": "TERMINAL_BIND"},
-            retry_401=False,
+    def _normalize_auth_region(self) -> None:
+        if "." not in self._token["api_url"]:
+            self._token["api_url"] = "apii" + self._token["api_url"] + ".ezvizlife.com"
+
+    def _select_mfa(self, channel: int | None, account: str | None) -> None:
+        self._login_verification.select(
+            channel, account, policy=self._mfa_channel_policy, region=self._token["api_url"]
         )
 
-        if not self._meta_ok(json_output):
-            raise PyEzvizError(
-                f"Could not request MFA code: Got {self._response_summary(json_output)})"
+    def get_mfa_channels(self, country_code: str) -> tuple[MfaChannel, ...]:
+        """Explicitly discover TERMINAL_BIND options for a telephone country code."""
+        if (
+            not isinstance(country_code, str)
+            or not country_code.isascii()
+            or not country_code.isdigit()
+            or not 1 <= len(country_code) <= 6
+        ):
+            raise PyEzvizError("Country code must be an ASCII telephone country code, e.g. 27")
+        with (
+            request_deadline(time.monotonic() + self._timeout),
+            request_budget_lock(self._token_lock),
+        ):
+            self._normalize_auth_region()
+            # Never keep an old extra-method grant after a failed explicit refresh.
+            self._mfa_channel_policy = _MfaChannelPolicy()
+            with auth_http_response(
+                self._session,
+                "get",
+                timeout=self._timeout,
+                label="Verification channel discovery",
+                url=self._url(API_ENDPOINT_MFA_CHANNELS),
+                params={"countryCode": country_code},
+            ) as response:
+                result = self._parse_json(response)
+                if not self._meta_ok(result):
+                    raise PyEzvizError(
+                        f"Verification channel discovery failed: {self._response_summary(result)}"
+                    )
+                channels = parse_channels(result)
+            self._mfa_channel_policy = _MfaChannelPolicy(
+                channels=tuple(
+                    sorted({1, 3, *(item.channel for item in channels if item.supported)})
+                ),
+                region=self._token["api_url"],
             )
+            return channels
 
-        return True
+    def _captcha_context(self, purpose: _CaptchaPurpose) -> _CaptchaContext:
+        state = self._login_verification
+        delivery = purpose is _CaptchaPurpose.MFA_DELIVERY
+        return _CaptchaContext(
+            region=self._token["api_url"],
+            feature_code=self.feature_code,
+            account=state.destination(self.account) if delivery else self.account,
+            purpose=purpose,
+            channel=state.channel if delivery else None,
+        )
+
+    def _authentication_preflight(
+        self,
+        sms_code: str | int | None,
+        mfa_channel: int | None,
+        mfa_account: str | None,
+        captcha: CaptchaChallenge | None,
+        captcha_code: str | None,
+        *,
+        migrate: bool = False,
+    ) -> tuple[str | None, str | None]:
+        """Shared entry checks; only fresh web-to-Android migration replaces identity."""
+        code = verification_code(sms_code)
+        self._select_mfa(mfa_channel, mfa_account)
+        image_code = self._captcha_state.consume(
+            captcha, captcha_code, self._captcha_context(_CaptchaPurpose.LOGIN)
+        )
+        if not migrate or has_channel99_login(self._token):
+            _compat_module_3.validate_login_identity(
+                cast(dict[str, Any], self._token), feature_code=self.feature_code
+            )
+        return code, image_code
+
+    def get_captcha(self, *, for_mfa: bool = False) -> CaptchaChallenge:
+        """Fetch one human-readable image; fetching again invalidates the old challenge."""
+        with (
+            request_deadline(time.monotonic() + self._timeout),
+            request_budget_lock(self._token_lock),
+        ):
+            self._captcha_state.clear()
+            self._normalize_auth_region()
+            context = self._captcha_context(
+                _CaptchaPurpose.MFA_DELIVERY if for_mfa else _CaptchaPurpose.LOGIN
+            )
+            if not context.account:
+                raise PyEzvizError("A usable account/contact is required for this CAPTCHA")
+            try:
+                with auth_http_response(
+                    self._session,
+                    "get",
+                    timeout=self._timeout,
+                    label="CAPTCHA image",
+                    transport_errors_as_http=True,
+                    url=self._url(API_ENDPOINT_CAPTCHA),
+                    max_body_bytes=MAX_CAPTCHA_IMAGE_BYTES,
+                    params={"account": context.account, "featureCode": self.feature_code},
+                ) as response:
+                    image = response.content
+                    if not 8 <= len(image) <= MAX_CAPTCHA_IMAGE_BYTES:
+                        raise PyEzvizError("CAPTCHA image size is outside the supported limit")
+                    return self._captcha_state.issue(image, context)
+            except BaseException:
+                self._captcha_state.clear()
+                raise
+
+    def cancel_captcha(self) -> None:
+        """Discard challenge state locally without a cloud request."""
+        with request_budget_lock(self._token_lock):
+            self._captcha_state.clear()
+
+    def send_mfa_code(
+        self,
+        *,
+        mfa_channel: int | None = None,
+        mfa_account: str | None = None,
+        captcha: CaptchaChallenge | None = None,
+        captcha_code: str | None = None,
+    ) -> bool:
+        """Explicit request/resend using selected contact, never a guessed SMS recipient."""
+        with (
+            request_deadline(time.monotonic() + self._timeout),
+            request_budget_lock(self._token_lock),
+        ):
+            state = self._login_verification
+            self._select_mfa(mfa_channel, mfa_account)
+            destination = state.destination(self.account)
+            if not destination:
+                reason, message = state.contact_error()
+                raise EzvizAuthVerificationCode(
+                    message,
+                    reason=reason,
+                    available_channels=state.available_channels(
+                        self._token["api_url"], self._mfa_channel_policy
+                    ),
+                )
+            # Metadata-backed contacts use the app's channel-aware unlogin API.
+            # Preserve the historical endpoint only for metadata-free callers.
+            endpoint = API_ENDPOINT_SEND_CODE
+            payload: JsonDict = {"from": destination, "bizType": "TERMINAL_BIND"}
+            image_code = self._captcha_state.consume(
+                captcha, captcha_code, self._captcha_context(_CaptchaPurpose.MFA_DELIVERY)
+            )
+            if state.metadata_present or image_code is not None or state.channel != 3:
+                endpoint = API_ENDPOINT_SEND_CODE_CHANNEL
+                payload.update(msgType=state.channel, imageCode=image_code or "")
+            with auth_http_response(
+                self._session,
+                "post",
+                timeout=self._timeout,
+                label="MFA code",
+                url=self._url(endpoint),
+                data=payload,
+            ) as response:
+                json_output = self._parse_json(response)
+            if not self._meta_ok(json_output):
+                error = verification_request_error(self._meta_code(json_output), json_output)
+                if error is not None:
+                    raise error
+                raise PyEzvizError(
+                    f"Could not request MFA code: {self._response_summary(json_output)}"
+                )
+            state.mark_sent(destination)
+            return True
 
     def get_service_urls(self) -> Any:
         """Get Ezviz service urls."""
@@ -1223,6 +1513,9 @@ class EzvizClient:
         limit: int = 30,
         offset: int = 0,
         max_retries: int = 0,
+        *,
+        validate_page: Callable[[JsonDict], None] | None = None,
+        recover_inventory: bool = False,
     ) -> Any:
         """Get data from pagelist API."""
         if max_retries > MAX_RETRIES:
@@ -1254,6 +1547,8 @@ class EzvizClient:
                     max_retries=retries,
                 )
                 if self._meta_code(payload) == 200:
+                    if validate_page is not None:
+                        validate_page(payload)
                     return payload
                 self.login()
                 _LOGGER.warning(
@@ -1265,7 +1560,13 @@ class EzvizClient:
                 retries += 1
             raise PyEzvizError("Can't gather proper data. Max retries exceeded.")
 
-        return collect_pagelist(fetch_page, json_key=json_key, limit=limit, offset=offset)
+        return collect_pagelist(
+            fetch_page,
+            json_key=json_key,
+            limit=limit,
+            offset=offset,
+            recover_inventory=recover_inventory,
+        )
 
     def get_alarminfo(self, serial: str, limit: int = 1, max_retries: int = 0) -> JsonDict:
         """Get data from alarm info API for camera serial."""
@@ -1313,10 +1614,10 @@ class EzvizClient:
                 :class:`~pyezvizapi.constants.UnifiedMessageSubtype`.
             limit: Clamp between 1 and 50 as enforced by the public API.
             date: Accepts ``YYYYMMDD`` string, :class:`datetime.date`, or
-                :class:`datetime.datetime`. Defaults to "today" in API format.
-            end_time: Pass the ``msgId`` (string) returned by the previous call
-                for pagination. The mobile app sends an empty string to fetch the
-                most recent message, so ``""`` is preserved on purpose here.
+                :class:`datetime.datetime`. Defaults to the process-local date.
+            end_time: Pass the last message's raw ``time`` from the previous page,
+            without converting units or substituting ``msgId``. An empty string
+            requests the newest messages.
             max_retries: Number of additional attempts when the backend reports
                 temporary failures. Capped by :data:`MAX_RETRIES`.
         """
@@ -1520,6 +1821,42 @@ class EzvizClient:
             _owner=_sys.modules[__name__],
         )
 
+    def set_people_detection(
+        self, serial: str, enabled: bool, *, channel_no: int, max_retries: int = 0
+    ) -> bool:
+        """Set the dedicated People detection switch (200) for a camera channel."""
+        return _controls.set_people_detection(
+            self, serial, enabled, channel_no, max_retries, _owner=_sys.modules[__name__]
+        )
+
+    def set_camera_switch(
+        self,
+        serial: str,
+        switch_type: DeviceSwitchType | int,
+        enabled: bool,
+        *,
+        channel_no: int,
+        max_retries: int = 0,
+    ) -> bool:
+        """Write a camera switch using the route for the caller-selected channel.
+
+        Channel zero keeps the generic device-wide route. Camera channels use
+        the dedicated endpoints for People detection and all-day recording.
+        This does not change cached state; poll inventory for readback.
+        """
+        switch_id = switch_type.value if isinstance(switch_type, DeviceSwitchType) else switch_type
+        if channel_no != 0:
+            if switch_id == DeviceSwitchType.HUMAN_INTELLIGENT_DETECTION.value:
+                return self.set_people_detection(
+                    serial, enabled, channel_no=channel_no, max_retries=max_retries
+                )
+            if switch_id == DeviceSwitchType.ALL_DAY_VIDEO.value:
+                return self.switch_status_other(
+                    serial, switch_id, int(enabled), channel_no, max_retries=max_retries
+                )
+        self.set_switch(serial, switch_id, enabled, channel=channel_no, max_retries=max_retries)
+        return True
+
     def set_camera_defence(
         self,
         serial: str,
@@ -1580,6 +1917,30 @@ class EzvizClient:
         return _controls.set_night_vision_mode(
             self, serial, mode, luminance, _owner=_sys.modules[__name__]
         )
+
+    def set_night_vision_settings(
+        self, serial: str, mode: int, luminance: int, duration: int
+    ) -> bool:
+        """Set all three night-vision fields on channel 1 via the Android query route."""
+        return _controls.set_night_vision_settings(
+            self, serial, mode, luminance, duration, _owner=_sys.modules[__name__]
+        )
+
+    def get_backlight_compensation(self, serial: str) -> _controls.BacklightCompensation | None:
+        """Read channel-1 backlight compensation; return None for unknown settings."""
+        return _controls.get_backlight_compensation(self, serial)
+
+    def set_backlight_compensation(
+        self, serial: str, enabled: bool, *, position: int | None = None
+    ) -> bool:
+        """Update channel-1 compensation, optionally selecting a manual region (1-5)."""
+        return _controls.set_backlight_compensation(
+            self, serial, enabled, position=position, _owner=_sys.modules[__name__]
+        )
+
+    def get_display_mode(self, serial: str) -> int | None:
+        """Read the channel-1 display preset without substituting a default."""
+        return _controls.get_display_mode(self, serial)
 
     def set_display_mode(self, serial: str, mode: int) -> bool:
         """Change video color and saturation mode."""
@@ -2116,8 +2477,8 @@ class EzvizClient:
 
     def _prefetch_latest_camera_alarms(
         self, serials: Iterable[str], *, chunk_size: int = 20
-    ) -> dict[str, dict[str, Any]]:
-        """Attempt to fetch the most recent unified message per camera serial."""
+    ) -> dict[str, JsonDict | None]:
+        """Fetch latest alarms; None means a complete query found no alarm."""
         return _devices._prefetch_latest_camera_alarms(
             self, serials, chunk_size=chunk_size, _owner=_sys.modules[__name__]
         )
@@ -2166,6 +2527,79 @@ class EzvizClient:
             self, serial, local_index, max_retries=max_retries, _owner=_sys.modules[__name__]
         )
 
+    @staticmethod
+    def _spotlight_auto_exposure_path(serial: str) -> str:
+        return (
+            f"{API_ENDPOINT_IOT_FEATURE}{serial}/Video/1/"
+            "SupplementLightMgr/ImageSupplementLightEventIntelligenceModeParams"
+        )
+
+    def get_spotlight_auto_exposure(self, serial: str) -> JsonDict:
+        """Read the Video/1 spotlight exposure property."""
+        return self._request_control_json(
+            "GET",
+            self._spotlight_auto_exposure_path(serial),
+            message="Could not read spotlight exposure compensation",
+        )
+
+    def set_spotlight_auto_exposure(self, serial: str, enabled: bool) -> None:
+        """Write the Video/1 spotlight exposure property."""
+        if type(enabled) is not bool:
+            raise ValueError("Expected a boolean exposure compensation state")
+        self._request_control_json(
+            "PUT",
+            self._spotlight_auto_exposure_path(serial),
+            json_body={"value": {"enabled": enabled, "brightnessAdjustmentMode": "auto"}},
+            message="Could not set spotlight exposure compensation",
+        )
+
+    def get_alarm_interval(self, serial: str, channel: int) -> JsonDict:
+        """Read the notification cooldown for an explicit channel."""
+        return self._request_control_json(
+            "GET",
+            "/v3/unifiedmsg/alarm-interval",
+            params={"deviceSerial": serial, "channelNo": channel, "deviceSync": 0},
+            message="Could not read notification cooldown",
+        )
+
+    def set_alarm_interval(
+        self, serial: str, channel: int, seconds: int, *, device_sync: bool
+    ) -> None:
+        """Set the raw notification cooldown in seconds."""
+        self._request_control_json(
+            "POST",
+            "/v3/unifiedmsg/alarm-interval",
+            params={
+                "deviceSerial": serial,
+                "channelNo": channel,
+                "deviceSync": int(device_sync),
+                "interval": seconds,
+            },
+            data={},
+            message="Could not set notification cooldown",
+        )
+
+    def set_body_detect_time_interval(self, serial: str, channel: int, seconds: int) -> None:
+        """Write the raw human detection duration."""
+        self._request_control_json(
+            "PUT",
+            f"{API_ENDPOINT_DEVCONFIG_BY_KEY}{serial}/{channel}/op",
+            params={"key": "BodyDetectTimeInterval", "value": str(seconds)},
+            message="Could not set human detection duration",
+        )
+
+    def _guarded_config(
+        self, method: str, serial: str, channel: int, key: str, *, value: str | None = None
+    ) -> JsonDict:
+        """Query-based devconfig variant for a guarded read/modify/write editor."""
+        params = {"key": key} if value is None else {"key": key, "value": value}
+        return self._request_control_json(
+            method,
+            f"{API_ENDPOINT_DEVCONFIG_BY_KEY}{serial}/{channel}/op",
+            params=params,
+            message=f"Could not {method} {key} configuration",
+        )
+
     def get_dev_config(
         self, serial: str, channel: int, key: str, *, max_retries: int = 0
     ) -> JsonDict:
@@ -2174,10 +2608,21 @@ class EzvizClient:
             self, serial, channel, key, max_retries=max_retries, _owner=_sys.modules[__name__]
         )
 
-    def ptz_control(self, command: str, serial: str, action: str, speed: int = 5) -> Any:
-        """PTZ Control by API."""
+    def ptz_control(
+        self, command: str, serial: str, action: str, speed: int = 5, *, channel: int = 1
+    ) -> bool:
+        """Send one cloud PTZ command to the specified playback channel.
+
+        Supply the device serial, command (for example LEFT or ZOOMIN), and
+        action (START or STOP). Continuous commands require a separate STOP
+        on the same channel. Channel 1 is the backward-compatible default.
+
+        Return True when the cloud acknowledges the request, not when the
+        camera finishes moving. Cloud rejection raises PyEzvizError; failed
+        requests are not replayed after reauthentication.
+        """
         return _devices.ptz_control(
-            self, command, serial, action, speed, _owner=_sys.modules[__name__]
+            self, command, serial, action, speed, channel=channel, _owner=_sys.modules[__name__]
         )
 
     def capture_picture(self, serial: str, channel: int, *, max_retries: int = 0) -> JsonDict:
@@ -2852,34 +3297,27 @@ class EzvizClient:
         )
 
     def get_2fa_check_code(
-        self, biz_type: str = "DEVICE_AUTH_CODE", username: str | None = None, max_retries: int = 0
+        self,
+        biz_type: str = "DEVICE_AUTH_CODE",
+        username: str | None = None,
+        max_retries: int = 0,
+        *,
+        msg_type: int | None = None,
     ) -> Any:
-        """Initiate 2FA check for sensitive operations. Elevates your session token permission.
+        """Request delivery of a verification code for a sensitive operation.
 
-        Args:
-            biz_type (str): The operation type. (DEVICE_ENCRYPTION | DEVICE_AUTH_CODE)
-            username (str): The account username.
-            max_retries (int): The maximum number of retries. Defaults to 0.
-
-        Raises:
-            PyEzvizError: If the operation fails.
-
-        Returns:
-            Any: JSON response with the following structure:
-                {
-                    "meta": {
-                        "code": int,       # Status code (200 if successful)
-                        "message": str         # Status message in chinese
-                        "moreInfo": null
-                    },
-                    "contact": {
-                        "type": str,   # 2FA code will be sent to this (EMAIL)
-                        "fuzzyContact": str     # Destination value (e.g., someone@email.local)
-                    }
-                }
+        Use `DEVICE_AUTH_CODE` for the camera sticker code or
+        `DEVICE_ENCRYPTION` for encryption keys. Pass an app-provided
+        delivery selector as `msg_type`, or omit it for the existing
+        request format. Returns delivery metadata, not the code itself.
         """
         return _intercom.get_2fa_check_code(
-            self, biz_type, username, max_retries, _owner=_sys.modules[__name__]
+            self,
+            biz_type,
+            username,
+            max_retries,
+            msg_type=msg_type,
+            _owner=_sys.modules[__name__],
         )
 
     def create_panoramic(self, serial: str, max_retries: int = 0) -> Any:
@@ -3037,29 +3475,44 @@ class EzvizClient:
             self, serial, max_retries=max_retries, _owner=_sys.modules[__name__]
         )
 
-    def enable_channel99(self, sms_code: int | None = None) -> JsonDict:
+    def enable_channel99(
+        self,
+        sms_code: str | int | None = None,
+        *,
+        mfa_channel: int | None = None,
+        mfa_account: str | None = None,
+        request_mfa: bool = True,
+        captcha: CaptchaChallenge | None = None,
+        captcha_code: str | None = None,
+    ) -> JsonDict:
         """Prepare an Android-profile login for channel-99 push.
 
-        Legacy web-profile tokens require a fresh credential login (and MFA if
+        Ordinary account tokens require a fresh credential login (and MFA if
         required). Merely changing headers does not migrate an existing session.
         Persist the returned token before starting push reception.
         """
         with request_budget_lock(self._token_lock):
+            push = channel99_profile(self._token)
+            sms_code, image_code = self._authentication_preflight(
+                sms_code, mfa_channel, mfa_account, captcha, captcha_code, migrate=True
+            )
             if self.mqtt_client is not None:
                 raise PyEzvizError("Stop and discard the MQTT client before migrating login")
-            if self._token.get("push_profile") == PUSH_PROFILE:
-                return self.login(sms_code)
+            if self._token.get("push_profile") == push.name:
+                if image_code is not None:
+                    return self._login(sms_code, request_mfa=request_mfa, image_code=image_code)
+                return self.login(sms_code, request_mfa=request_mfa)
             if not self.account or not self.password:
                 raise EzvizAuthTokenExpired(
                     "Channel-99 migration requires a fresh credential login"
                 )
-            self._token["push_profile"] = PUSH_PROFILE
+            self._token["push_profile"] = push.name
             self._token["feature_code"] = self.feature_code
-            for key in ("push_state", "service_urls", "user_id", "username"):
+            for key in ("push_state", "push_register_json", "service_urls", "user_id", "username"):
                 cast(dict[str, Any], self._token).pop(key, None)
             synchronize_http_headers(
                 self._session.headers,
-                ANDROID_PROFILE,
+                push,
                 None,
                 scope="profile",
                 feature_code=self.feature_code,
@@ -3067,16 +3520,33 @@ class EzvizClient:
             # Do not refresh a legacy session while presenting the new profile.
             self._token["session_id"] = None
             self._token["rf_session_id"] = None
-            return self._login(sms_code)
+            if image_code is not None:
+                return self._login(sms_code, request_mfa=request_mfa, image_code=image_code)
+            return self._login(sms_code, request_mfa=request_mfa)
 
-    def login(self, sms_code: int | None = None) -> JsonDict:
+    def login(
+        self,
+        sms_code: str | int | None = None,
+        *,
+        mfa_channel: int | None = None,
+        mfa_account: str | None = None,
+        request_mfa: bool = True,
+        captcha: CaptchaChallenge | None = None,
+        captcha_code: str | None = None,
+    ) -> JsonDict:
         """Get or refresh credentials, serializing mutation and persistence with push."""
         with request_budget_lock(self._token_lock):
-            return self._login_or_refresh(sms_code)
+            sms_code, image_code = self._authentication_preflight(
+                sms_code, mfa_channel, mfa_account, captcha, captcha_code
+            )
+            if image_code is not None:
+                return self._login(sms_code, request_mfa=request_mfa, image_code=image_code)
+            return self._login_or_refresh(sms_code, request_mfa=request_mfa)
 
-    def _login_or_refresh(self, sms_code: int | None = None) -> JsonDict:
+    def _login_or_refresh(
+        self, sms_code: str | int | None = None, *, request_mfa: bool = True
+    ) -> JsonDict:
         """Login implementation under the shared credential lock."""
-        validate_feature_code(cast(dict[str, Any], self._token), feature_code=self.feature_code)
         session_id = self._token.get("session_id")
         refresh_session_id = self._token.get("rf_session_id")
         if session_id and refresh_session_id:
@@ -3092,19 +3562,15 @@ class EzvizClient:
             except EzvizAuthTokenExpired:
                 if not (self.account and self.password):
                     raise
-                self._token.update(
-                    {
-                        "session_id": None,
-                        "rf_session_id": None,
-                        "username": None,
-                        "api_url": self._token["api_url"],
-                    }
-                )
-                return self.login(sms_code=sms_code)
+                # Invalidate only the rejected credentials. Keep the account and its
+                # keys together until a complete replacement login is validated.
+                self._token.update({"session_id": None, "rf_session_id": None})
+                self._session.headers.pop("sessionId", None)
+                return self._login(sms_code, request_mfa=request_mfa)
             return cast(dict[Any, Any], self._token)
 
         if self.account and self.password:
-            return self._login(sms_code)
+            return self._login(sms_code, request_mfa=request_mfa)
 
         raise PyEzvizError("Login with account and password required")
 
@@ -3200,6 +3666,29 @@ class EzvizClient:
         return _settings.set_answer_call(
             self, serial, enable, max_retries, _owner=_sys.modules[__name__]
         )
+
+    def get_intelligent_app_detail(self, serial: str, resource_id: str) -> JsonDict:
+        """Read ability configs and native app states for an opaque pagelist resource ID."""
+        if not all(
+            isinstance(part, str)
+            and part.strip()
+            and part == part.strip()
+            and part not in (".", "..")
+            for part in (serial, resource_id)
+        ):
+            raise ValueError("Expected a device serial and a nonempty resource ID")
+        path = f"/v3/intelligent-app/devicedetail/{quote(serial, safe='')}/{quote(resource_id, safe='')}"
+        result = self._request_json(
+            "GET",
+            path,
+            params={"language": self._session.headers["language"]},
+            retry_401=False,
+            allow_redirects=False,
+        )
+        data = result.get("data")
+        if not self._meta_ok(result) or not isinstance(data, dict):
+            raise PyEzvizError("Could not read intelligent app detail")
+        return data
 
     def manage_intelligent_app(
         self,
@@ -3355,6 +3844,20 @@ class EzvizClient:
             self, serial, enable, channel_no, max_retries, _owner=_sys.modules[__name__]
         )
 
+    def get_warning_light_state(self, serial: str, *, channel_no: int = 0) -> bool | None:
+        """Read the camera warning-light switch from a fresh device inventory.
+
+        Return None when the selected channel has no usable state. Legacy
+        unscoped rows apply only to the device-level channel (0).
+        """
+        if type(channel_no) is not int or channel_no < 0:
+            raise PyEzvizError("Warning light channel must be a nonnegative integer")
+        rows = self.get_device_infos(serial).get("SWITCH")
+        row = switch_rows(rows, channel_no=channel_no).get(DeviceSwitchType.ALARM_LIGHT.value)
+        if row is None or (channel_no != 0 and "channelNo" not in row):
+            return None
+        return power_state(row.get("enable"))
+
     def detection_sensibility(
         self, serial: str, sensibility: int = 3, type_value: int = 3, max_retries: int = 0
     ) -> bool | str:
@@ -3470,6 +3973,32 @@ class EzvizClient:
             max_retries=max_retries,
             _owner=_sys.modules[__name__],
         )
+
+    def upload_custom_alarm_audio(self, audio: bytes) -> str:
+        """Upload encoded alarm audio and return its cloud URL.
+
+        Audio is sent as supplied, without transcoding. This does not
+        register the recording to a device or select it as the alarm sound.
+        """
+        if not isinstance(audio, bytes) or not audio:
+            raise ValueError("Expected non-empty encoded alarm audio bytes")
+        path = "/v3/clients/v1/file/upload"
+        request = requests.Request(
+            "POST",
+            self._url(path),
+            params={"bizType": 3},
+            files={"file": ("file", audio, "multipart/form-data")},
+        )
+        prepared = self._session.prepare_request(request)
+        response = self._send_prepared(prepared, retry_401=False, allow_redirects=False)
+        if 300 <= response.status_code < 400:
+            raise PyEzvizError("Custom alarm audio upload returned a redirect")
+        payload = self._parse_json(response)
+        self._ensure_ok(payload, "Could not upload custom alarm audio")
+        file_url = payload.get("fileUrl")
+        if not isinstance(file_url, str) or not file_url.strip():
+            raise PyEzvizError("Missing custom alarm audio file URL")
+        return file_url
 
     def add_voice_info(
         self,
@@ -3703,7 +4232,15 @@ class EzvizClient:
         *,
         max_retries: int = 0,
     ) -> JsonDict:
-        """Batch query encrypt keys for devices, matching the mobile client's risk API."""
+        """Submit an app-style batch camera key request and return the raw response.
+
+        Pass the account area ID and form fields `deviceSerialList`,
+        `checkcode`, and `msgType`. Android sends one comma-separated
+        serial string with a trailing comma. Use any verification code
+        required by EZVIZ; this method does not initiate verification.
+        The app reads the per-device results from `responseDetail`.
+        Treat the returned payload as sensitive and do not log it.
+        """
         return _settings.get_device_list_encrypt_key(
             self, area_id, form_data, max_retries=max_retries, _owner=_sys.modules[__name__]
         )
@@ -4106,22 +4643,86 @@ class EzvizClient:
                 )
             return self.mqtt_client
 
+    _DEVICE_PAGE_FILTER = (
+        "CLOUD, TIME_PLAN, CONNECTION, SWITCH,"
+        "STATUS, WIFI, NODISTURB, KMS,"
+        "P2P, CHANNEL, VTM, DETECTOR,"
+        "FEATURE, CUSTOM_TAG, UPGRADE, VIDEO_QUALITY,"
+        "QOS, PRODUCTS_INFO, SIM_CARD, MULTI_UPGRADE_EXT,"
+        "FEATURE_INFO"
+    )
+
     def _get_page_list(self) -> Any:
         """Get ezviz device info broken down in sections."""
-        return self._api_get_pagelist(
-            page_filter="CLOUD, TIME_PLAN, CONNECTION, SWITCH,"
-            "STATUS, WIFI, NODISTURB, KMS,"
-            "P2P, CHANNEL, VTM, DETECTOR,"
-            "FEATURE, CUSTOM_TAG, UPGRADE, VIDEO_QUALITY,"
-            "QOS, PRODUCTS_INFO, SIM_CARD, MULTI_UPGRADE_EXT,"
-            "FEATURE_INFO",
-            json_key=None,
-        )
+        return self._api_get_pagelist(page_filter=self._DEVICE_PAGE_FILTER, recover_inventory=True)
+
+    def _get_device_page(self, serial: str) -> JsonDict | None:
+        """Try the app's serial-scoped resource endpoint."""
+        if serial in {".", ".."}:
+            return None
+        path = f"{API_ENDPOINT_PAGELIST.rsplit('/', 1)[0]}/{quote(serial, safe='')}"
+        try:
+            payload = self._request_json(
+                "GET",
+                path,
+                params={"filter": self._DEVICE_PAGE_FILTER.replace(" ", "")},
+            )
+        except HTTPError as err:
+            if self._http_error_status(err) in {404, 405, 501}:
+                return None
+            raise
+        # Let the account pagelist handle recovery for metadata-level errors.
+        if self._meta_code(payload) != 200:
+            return None
+        rows = payload.get("deviceInfos")
+        resources = payload.get("resourceInfos")
+        # Missing resource metadata would discard routing information. For
+        # multiple resources, retain the account ordering used by legacy callers.
+        if (
+            not isinstance(resources, list)
+            or len(resources) != 1
+            or not isinstance(resource := resources[0], dict)
+            or resource.get("deviceSerial") != serial
+            or not isinstance(resource_id := resource.get("resourceId"), str)
+            or not resource_id.strip()
+        ):
+            return None
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1
+            or not isinstance(rows[0], dict)
+            or rows[0].get("deviceSerial") != serial
+        ):
+            return None
+
+        return None if self._has_deferred_device_routing(payload, serial, resource_id) else payload
+
+    @staticmethod
+    def _has_deferred_device_routing(payload: JsonDict, serial: str, resource_id: str) -> bool:
+        """Detect missing routing rows explicitly marked deferred by EZVIZ."""
+        meta = payload.get("meta")
+        deferred = meta.get("moreInfo") if isinstance(meta, Mapping) else None
+        if not isinstance(deferred, Mapping):
+            return False
+        for section, key in (
+            ("CLOUD", resource_id),
+            ("CHANNEL", resource_id),
+            ("VTM", resource_id),
+            ("CONNECTION", serial),
+            ("WIFI", serial),
+            ("P2P", serial),
+        ):
+            if section not in deferred:
+                continue
+            reported = payload.get(section)
+            if not isinstance(reported, Mapping) or not reported.get(key):
+                return True
+        return False
 
     def get_page_list(self) -> Any:
-        """Return the full pagelist payload without filtering."""
+        """Return the merged payload for the standard section filter."""
 
-        return self._get_page_list()
+        return self._api_get_pagelist(page_filter=self._DEVICE_PAGE_FILTER)
 
     def export_token(self) -> dict[str, Any]:
         """Return an independent snapshot of the current authentication token."""
@@ -4129,8 +4730,18 @@ class EzvizClient:
         with request_budget_lock(self._token_lock):
             return deepcopy(cast(dict[str, Any], self._token))
 
-    def get_device(self) -> Any:
-        """Get ezviz devices filter."""
+    def get_device(self, *, strict: bool = False) -> Any:
+        """Return the account's raw CLOUD device inventory.
+
+        In strict mode, validate device rows before merging pages and require
+        an explicit final page. Raise PyEzvizError if those checks fail.
+        """
+        if strict:
+            return self._api_get_pagelist(
+                page_filter="CLOUD",
+                json_key="deviceInfos",
+                validate_page=validate_device_inventory_page,
+            )
         return self._api_get_pagelist(page_filter="CLOUD", json_key="deviceInfos")
 
     def get_connection(self) -> Any:
@@ -4168,6 +4779,7 @@ class EzvizClient:
     def close_session(self) -> None:
         """Clear current session."""
         with request_budget_lock(self._token_lock):
+            self._captcha_state.clear()
             if self._session:
                 self._session.close()
 
@@ -4238,6 +4850,7 @@ __all__ = [
     "API_ENDPOINT_IOT_FEATURE_PRODUCT_VOICE_CONFIG",
     "API_ENDPOINT_IOT_VIRTUAL_BIND",
     "API_ENDPOINT_LOGIN",
+    "API_ENDPOINT_LOGIN_V6",
     "API_ENDPOINT_LOGOUT",
     "API_ENDPOINT_MANAGED_DEVICE_BASE",
     "API_ENDPOINT_OFFLINE_NOTIFY",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from custom_components.ezviz_rtsp.pyezvizapi.cli.auth import add_mfa_arguments
 from custom_components.ezviz_rtsp.pyezvizapi.cli.commands.lan import add_lan_arguments
 from custom_components.ezviz_rtsp.pyezvizapi.cli.commands.recording_batch import add_recordings_arguments
 from custom_components.ezviz_rtsp.pyezvizapi.constants import LOCAL_SDK_ECDH_DEFAULT_RECEIVER_PORT, BatteryCameraWorkMode
@@ -150,7 +151,10 @@ def add_camera_arguments(subparsers: Any) -> None:
         help="Speed of the movement",
         default=5,
         type=int,
-        choices=range(1, 10),
+        choices=range(1, 11),
+    )
+    parser_camera_move.add_argument(
+        "--channel", type=int, help="Reported cloud playback channel (default: 1)"
     )
 
     parser_camera_move_coords = subparsers_camera.add_parser(
@@ -277,12 +281,12 @@ def add_unifiedmsg_arguments(subparsers: Any) -> None:
     parser_unified.add_argument(
         "--date",
         required=False,
-        help="Date in YYYYMMDD format (default: today in API timezone)",
+        help="Date in YYYYMMDD format (default: today in the process's local timezone)",
     )
     parser_unified.add_argument(
         "--end-time",
         required=False,
-        help="Pagination token (msgId) returned by previous call (default: latest)",
+        help="Raw time of the last message on the previous page (default: latest)",
     )
     parser_unified.add_argument(
         "--urls-only",
@@ -1572,8 +1576,14 @@ def add_stream_hcnetsdk_command_plan_generate_arguments(subparsers_stream: Any) 
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI syntax without account, camera or optional decoder access."""
     parser = argparse.ArgumentParser(prog="pyezvizapi")
+    parser.add_argument(
+        "--brand",
+        choices=("ezviz", "beansview"),
+        help="Account brand for a fresh login (default: saved token brand or ezviz)",
+    )
     parser.add_argument("-u", "--username", required=False, help="Ezviz username")
     parser.add_argument("-p", "--password", required=False, help="Ezviz Password")
+    add_mfa_arguments(parser)
     parser.add_argument(
         "-r",
         "--region",

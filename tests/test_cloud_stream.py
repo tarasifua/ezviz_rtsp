@@ -1128,6 +1128,47 @@ async def test_options_codes_step_fetch_errors() -> None:
     assert retry2["errors"] == {"base": "invalid_mfa"}
 
 
+async def test_config_flow_mfa_preserves_leading_zeros() -> None:
+    from custom_components.ezviz_rtsp.config_flow import EzvizConfigFlow
+
+    flow = EzvizConfigFlow()
+    flow.hass = MagicMock()
+    flow.hass.async_add_executor_job = AsyncMock(
+        side_effect=lambda fn, *args: fn(*args)
+    )
+    flow._mfa_data = {
+        "username": "user@example.com",
+        "password": "secret",
+        "url": "apiieu.ezvizlife.com",
+    }
+    flow._mfa_action = "create"
+
+    with patch(
+        "custom_components.ezviz_rtsp.config_flow._validate_and_create_auth"
+    ) as validate:
+        bad = await flow.async_step_mfa({"mfa_code": "abc"})
+        assert bad["type"] == "form"
+        assert bad["errors"] == {"base": "invalid_mfa"}
+        validate.assert_not_called()
+
+        validate.return_value = {
+            "session_id": "sid",
+            "rf_session_id": "rf",
+            "url": "apiieu.ezvizlife.com",
+            "type": "cloud",
+        }
+        result = await flow.async_step_mfa({"mfa_code": " 012345 "})
+        assert result["type"] == "create_entry"
+        validate.assert_called_once_with(
+            {
+                "username": "user@example.com",
+                "password": "secret",
+                "url": "apiieu.ezvizlife.com",
+            },
+            "012345",
+        )
+
+
 async def test_options_menu_and_video_step() -> None:
     flow, _ = _options_flow({})
     menu = await flow.async_step_init()

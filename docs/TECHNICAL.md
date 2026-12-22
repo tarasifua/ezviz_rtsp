@@ -189,7 +189,7 @@ requires a version the built-in one rules out is exactly what hassfest flags:
 pyezvizapi==1.0.5.0, which Home Assistant depends on.
 ```
 
-To avoid that, this integration **ships its own copy** of `pyezvizapi` 2.5.1
+To avoid that, this integration **ships its own copy** of `pyezvizapi` 2.9.1
 inside `custom_components/ezviz_rtsp/pyezvizapi/` and imports it from there. It
 does **not** list `pyezvizapi` in its `requirements`, so Home Assistant never
 installs or replaces it, and this integration can run next to the built-in
