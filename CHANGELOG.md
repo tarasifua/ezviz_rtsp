@@ -3,6 +3,14 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.2.6] — 2026-12-22
+
+### Fixed
+- **Stop unsolicited 2FA e-mails on encrypted cameras.** Live view, alarm thumbnails, and SD-card recordings no longer call `get_cam_key` in the background, which triggered EZVIZ to e-mail a one-time security code on every stream attempt or reload for accounts with two-step verification enabled. The integration now always uses the key stored under **Configure → Verification codes**.
+- **On-demand cloud key fetch with two-step verification.** Added **Fetch key from EZVIZ cloud** to **Configure → Verification codes**, with a follow-up two-step verification prompt when EZVIZ requests a one-time e-mail/SMS code (`20002`), saving the camera's actual encryption key once retrieved.
+- **Always preserve exact case for verification codes and custom keys.** Removed the **Custom encryption key (keep case)** toggle and automatic uppercasing; entered codes and custom keys are now stored exactly as typed.
+- **Track camera encryption state live.** `LiveStream.encrypted` now reads the coordinator's latest data instead of caching the value at startup, so toggling video encryption in the EZVIZ app takes effect without reloading Home Assistant.
+
 ## [2.2.5] — 2026-12-22
 
 ### Fixed
