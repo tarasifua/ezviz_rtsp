@@ -3,6 +3,14 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.2.7] — 2026-12-22
+
+### Changed
+- **Updated bundled `pyezvizapi` from `2.5.1` to `2.9.1`.** Brings upstream fixes for `login/v6` RSA password encryption, regional MFA channel discovery, incomplete device-inventory pagination detection, unknown `alarm_sound_mode` values (such as on HP5 cameras), scoped device reads, and automatic encrypted MPEG-PS header detection on live playback.
+
+### Fixed
+- **Preserve leading zeros in account login 2FA codes.** The login/reauth MFA step now forwards the verification code as a string instead of converting it to an integer, so codes starting with `0` (for example `012345`) are accepted without truncation, and non-digit input is rejected immediately without re-sending an MFA code.
+
 ## [2.2.6] — 2026-12-22
 
 ### Fixed
