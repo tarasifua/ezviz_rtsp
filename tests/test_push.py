@@ -134,11 +134,18 @@ class _FakePushClient:
         self.token = copy.deepcopy(token or {})
         self.on_token_updated = on_token_updated
         self.feature_code = feature_code
-        self.mqtt: _FakeMqttClient | None = None
+        self.mqtt_client: _FakeMqttClient | None = None
+        self.mqtt_clients: list[_FakeMqttClient] = []
+        self.login_calls = 0
         self.closed = False
         self.__class__.instances.append(self)
 
+    @property
+    def mqtt(self) -> _FakeMqttClient | None:
+        return self.mqtt_client
+
     def login(self, sms_code=None) -> dict[str, Any]:
+        self.login_calls += 1
         return copy.deepcopy(self.token)
 
     def load_cameras(self, refresh: bool = True) -> dict[str, dict[str, Any]]:
@@ -148,10 +155,12 @@ class _FakePushClient:
         return copy.deepcopy(self.token)
 
     def get_mqtt_client(self, on_message_callback=None) -> _FakeMqttClient:
-        if self.mqtt is None:
-            self.mqtt = _FakeMqttClient(on_message_callback)
-            self.mqtt.connect_error = self.__class__.connect_error
-        return self.mqtt
+        if self.mqtt_client is None:
+            client = _FakeMqttClient(on_message_callback)
+            client.connect_error = self.__class__.connect_error
+            self.mqtt_client = client
+            self.mqtt_clients.append(client)
+        return self.mqtt_client
 
     def close_session(self) -> None:
         self.closed = True
@@ -598,3 +607,63 @@ async def test_fatal_auth_push_error_triggers_reauth_without_breaking_setup(hass
     assert isinstance(entry.runtime_data.push_manager, EzvizPushManager)
 
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_fresh_channel99_skips_immediate_refresh_but_reload_refreshes(hass) -> None:
+    entry = _cloud_entry(with_channel99_token=True)
+    entry.add_to_hass(hass)
+    await _setup_entry(hass, entry)
+
+    # Right after fresh login/reauth, enable_channel99() already fetched a valid
+    # session and service_urls, so setup skips a redundant refresh call.
+    first_client = _FakePushClient.instances[0]
+    assert first_client.login_calls == 0
+
+    # On a subsequent restart/reload (loaded from TokenStore), login() runs.
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await _setup_entry(hass, entry)
+    second_client = _FakePushClient.instances[1]
+    assert second_client.login_calls == 1
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_initial_registration_rejection_retries_once_when_push_state_empty(
+    hass, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = _cloud_entry(with_channel99_token=True)
+    entry.add_to_hass(hass)
+
+    with (
+        patch("custom_components.ezviz_rtsp.push.PUSH_HEALTH_SECONDS", 0.01),
+        patch("custom_components.ezviz_rtsp.push.PUSH_REGISTRATION_RETRY_SECONDS", 0.01),
+    ):
+        await _setup_entry(hass, entry)
+        client = _FakePushClient.instances[0]
+        first_mqtt = client.mqtt_clients[0]
+        first_mqtt.health_error = EzvizPushFatalError("Channel-99 registration rejected")
+
+        # Wait for health check to observe the rejection and perform the single retry.
+        for _ in range(50):
+            if len(client.mqtt_clients) >= 2 and client.mqtt_clients[1].connect_calls == 1:
+                break
+            await asyncio.sleep(0.01)
+
+        assert len(client.mqtt_clients) == 2
+        assert first_mqtt.stop_calls == 1
+        assert client.mqtt_clients[1].connect_calls == 1
+        assert "Channel-99 registration rejected" in caplog.text
+
+        # A second rejection does NOT loop forever; it stops and logs the message.
+        second_mqtt = client.mqtt_clients[1]
+        second_mqtt.health_error = EzvizPushFatalError("Channel-99 registration rejected")
+        for _ in range(50):
+            if second_mqtt.stop_calls >= 1:
+                break
+            await asyncio.sleep(0.01)
+
+        assert second_mqtt.stop_calls == 1
+        assert len(client.mqtt_clients) == 2
+        assert "EZVIZ push stopped (EzvizPushFatalError: Channel-99 registration rejected)" in caplog.text
+
+        assert await hass.config_entries.async_unload(entry.entry_id)

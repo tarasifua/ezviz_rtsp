@@ -85,6 +85,7 @@ class TokenStore:
         self._pending_lock = Lock()
         self._pending: set[Future[None]] = set()
         self._closed = False
+        self.migrated_fresh_token = False
 
     async def async_load(self) -> dict[str, Any] | None:
         """Load the stored token snapshot, or None if none was persisted yet."""
@@ -103,6 +104,7 @@ class TokenStore:
             # Keep entry.data compact: remove the full token once durably stored.
             compact = {k: v for k, v in self._entry.data.items() if k != CONF_TOKEN}
             self._hass.config_entries.async_update_entry(self._entry, data=compact)
+            self.migrated_fresh_token = True
             return token
 
         saved = await self.async_load()

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 PUSH_RETRY_SECONDS = 300
+PUSH_REGISTRATION_RETRY_SECONDS = 15
 PUSH_HEALTH_SECONDS = 5
 PUSH_STOP_TIMEOUT_SECONDS = 5
 
@@ -38,6 +39,12 @@ _AUTH_FATAL_MESSAGES = frozenset(
     {
         "Channel-99 session expired; reauthentication required",
         "Channel-99 refresh rejected; reauthentication required",
+    }
+)
+_REGISTRATION_RETRYABLE_MESSAGES = frozenset(
+    {
+        "Channel-99 registration rejected",
+        "Invalid channel-99 registration response",
     }
 )
 
@@ -227,6 +234,7 @@ class EzvizPushManager:
         self._health_task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._reauth_requested = False
+        self._registration_retried = False
 
     def async_start(self, *, token: Mapping[str, Any] | None = None) -> None:
         """Start push reception in the background without blocking setup."""
@@ -302,9 +310,12 @@ class EzvizPushManager:
             try:
                 await self._hass.async_add_executor_job(mqtt.raise_if_failed)
             except Exception as err:  # noqa: BLE001
+                if await self._async_retry_initial_registration(err):
+                    return
                 _LOGGER.warning(
-                    "EZVIZ push worker failed (%s); polling remains active",
+                    "EZVIZ push worker failed (%s: %s); polling remains active",
                     type(err).__name__,
+                    err,
                 )
                 if await self._async_handle_terminal_failure(err):
                     return
@@ -313,6 +324,37 @@ class EzvizPushManager:
                         self._async_connect(), f"{DOMAIN}_push_recovery"
                     )
                 return
+
+    async def _async_retry_initial_registration(self, err: Exception) -> bool:
+        """Retry once if /v3/push/token was rejected before any push_state was saved."""
+        if (
+            self._registration_retried
+            or not isinstance(err, EzvizPushFatalError)
+            or str(err) not in _REGISTRATION_RETRYABLE_MESSAGES
+            or self._stopping.is_set()
+        ):
+            return False
+        token = self._client.export_token()
+        if isinstance(token, Mapping) and token.get("push_state"):
+            return False
+
+        self._registration_retried = True
+        _LOGGER.warning(
+            "EZVIZ push registration failed (%s) before device setup; "
+            "retrying once in %s seconds",
+            err,
+            PUSH_REGISTRATION_RETRY_SECONDS,
+        )
+        await self._hass.async_add_executor_job(self._stop_sync, True)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._stopping.wait(), PUSH_REGISTRATION_RETRY_SECONDS
+            )
+        if not self._stopping.is_set():
+            self._task = self._hass.async_create_background_task(
+                self._async_connect(), f"{DOMAIN}_push_registration_retry"
+            )
+        return True
 
     async def _async_handle_terminal_failure(self, err: Exception) -> bool:
         """Stop automatic retries when a fatal push error requires user action."""
@@ -323,15 +365,17 @@ class EzvizPushManager:
         if is_auth_fatal:
             self._request_reauth()
             _LOGGER.error(
-                "EZVIZ push stopped (%s); polling remains active. "
+                "EZVIZ push stopped (%s: %s); polling remains active. "
                 "Reauthenticate the integration to restore instant push events.",
                 type(err).__name__,
+                err,
             )
         else:
             _LOGGER.error(
-                "EZVIZ push stopped (%s); polling remains active. "
+                "EZVIZ push stopped (%s: %s); polling remains active. "
                 "Check Home Assistant logs and reload the integration.",
                 type(err).__name__,
+                err,
             )
 
         await self._hass.async_add_executor_job(self._stop_sync)
@@ -351,7 +395,7 @@ class EzvizPushManager:
             if self._stopping.is_set():
                 self._stop_sync()
 
-    def _stop_sync(self) -> None:
+    def _stop_sync(self, discard_client: bool = False) -> None:
         """Best-effort stop of the MQTT push client (executor thread)."""
         mqtt = self._mqtt
         if mqtt is None:
@@ -363,6 +407,8 @@ class EzvizPushManager:
             _LOGGER.debug("EZVIZ push cleanup failed (%s)", type(err).__name__)
         else:
             _LOGGER.debug("EZVIZ channel-99 push client stopped")
+        if discard_client and getattr(self._client, "mqtt_client", None) is mqtt:
+            self._client.mqtt_client = None
 
     async def async_stop(self) -> None:
         """Stop background tasks and disconnect the MQTT push client."""

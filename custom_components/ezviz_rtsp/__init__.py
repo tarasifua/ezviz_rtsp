@@ -47,7 +47,7 @@ from .pyezvizapi.exceptions import (
     PyEzvizError,
 )
 from .recordings import async_close_store, async_setup_recordings
-from .tokens import TokenStore
+from .tokens import TokenStore, has_push_login
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -188,21 +188,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
             feature_code=loaded_token.get(CONF_FEATURE_CODE),
         )
 
-        try:
-            await hass.async_add_executor_job(ezviz_client.login)
+        # Skip an immediate refresh right after a fresh channel-99 login/reauth:
+        # enable_channel99() just minted the session and fetched service_urls,
+        # and back-to-back login -> refresh -> /v3/push/token can trigger a
+        # transient registration rejection on EZVIZ's servers.
+        fresh_channel99 = (
+            token_store.migrated_fresh_token
+            and has_push_login(loaded_token)
+            and bool(loaded_token.get("service_urls"))
+        )
 
-        except (EzvizAuthTokenExpired, EzvizAuthVerificationCode) as error:
-            await token_store.async_close()
-            if hasattr(ezviz_client, "close_session"):
-                await hass.async_add_executor_job(ezviz_client.close_session)
-            raise ConfigEntryAuthFailed from error
+        if not fresh_channel99:
+            try:
+                await hass.async_add_executor_job(ezviz_client.login)
 
-        except (InvalidURL, HTTPError, PyEzvizError) as error:
-            await token_store.async_close()
-            if hasattr(ezviz_client, "close_session"):
-                await hass.async_add_executor_job(ezviz_client.close_session)
-            _LOGGER.error("Unable to connect to Ezviz service: %s", str(error))
-            raise ConfigEntryNotReady from error
+            except (EzvizAuthTokenExpired, EzvizAuthVerificationCode) as error:
+                await token_store.async_close()
+                if hasattr(ezviz_client, "close_session"):
+                    await hass.async_add_executor_job(ezviz_client.close_session)
+                raise ConfigEntryAuthFailed from error
+
+            except (InvalidURL, HTTPError, PyEzvizError) as error:
+                await token_store.async_close()
+                if hasattr(ezviz_client, "close_session"):
+                    await hass.async_add_executor_job(ezviz_client.close_session)
+                _LOGGER.error("Unable to connect to Ezviz service: %s", str(error))
+                raise ConfigEntryNotReady from error
 
         coordinator = EzvizDataUpdateCoordinator(
             hass, entry, api=ezviz_client, api_timeout=entry.options[CONF_TIMEOUT]
