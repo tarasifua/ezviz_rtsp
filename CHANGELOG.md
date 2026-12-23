@@ -3,6 +3,12 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.3.1] — 2026-12-23
+
+### Fixed
+- **Decrypt encrypted SD-card ADTS AAC audio.** Some EZVIZ cameras (such as the DP2) encrypt ADTS AAC audio independently of video in SD-card playback, causing ffmpeg conversion to fail with AAC decode errors (such as `Prediction is not allowed in AAC-LC.` or `channel element ... is not allocated` / `Decode error rate ... exceeds maximum 0.666667`) or save corrupted audio. The integration now probes a small ADTS sample before MP4 conversion and decrypts the clip's ADTS AAC track when encrypted while leaving clear audio untouched.
+- **Video-only fallback when SD audio cannot be decoded.** If an SD recording's audio track still fails decoding in ffmpeg, conversion now retries without audio (`-an`) while keeping video stream copy instead of failing the recording outright.
+
 ## [2.3.0] — 2026-12-23
 
 ### Breaking
