@@ -3,22 +3,18 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [2.3.0-beta2] — 2026-12-23
-
-### Fixed
-- **Skip redundant session refresh right after fresh channel-99 login/reauth.** Setup now reuses the just-minted session and `service_urls` instead of calling `refresh_credentials` immediately before push registration; subsequent restarts and reloads still refresh normally.
-- **Retry initial push registration once before giving up.** If `/v3/push/token` returns a registration rejection while `push_state` is still empty, the push manager waits 15 seconds and retries once automatically instead of requiring a Home Assistant restart.
-- **Include the credential-free error reason** in push failure log messages.
-
-## [2.3.0-beta1] — 2026-12-23
+## [2.3.0] — 2026-12-23
 
 ### Breaking
-- **Reauthentication required for instant push events.** Existing accounts keep polling normally after updating, while Home Assistant prompts to reauthenticate so the integration can switch to EZVIZ's channel-99 push session.
+- **Reauthentication required after updating from 2.2.x.** Instant push notifications use EZVIZ's channel-99 push session, which cannot be migrated silently from an existing web-profile token. Existing accounts keep polling normally while Home Assistant prompts to reauthenticate; once signed in again (including 2FA if enabled), instant push starts automatically without restarting Home Assistant.
 
 ### Added
-- **Instant push events via EZVIZ channel-99 MQTT (#13).** Fires `ezviz_rtsp_push_event` on the HA event bus with resolved `device_id`, and immediately updates `last_alarm_type_code`, `last_alarm_type_name`, `last_alarm_time`, `last_alarm_pic`, and `Motion_Trigger` (excluding doorbell rings and lock unlocks). Supports both alarm pushes (`channel_type: 1`) and doorbell/peephole call pushes (`channel_type: 14`).
-- **New `event` platform entities:** Doorbell (`EventDeviceClass.DOORBELL`, `ring`) for doorbells and smart peepholes (`BDoorBell`, `CatEye`, or doorbell capability) and Alarm (`alarm`, `ring`, `lock_unlocked`) for every camera.
-- **Durable private token storage** in `.storage` for rotating credentials and channel-99 push keys.
+- **Instant push notifications via EZVIZ channel-99 MQTT (#13).** Fires `ezviz_rtsp_push_event` on the HA event bus with resolved `device_id`, and immediately updates `last_alarm_type_code`, `last_alarm_type_name`, `last_alarm_time`, `last_alarm_pic` (and the Last motion image entity), and `Motion_Trigger` (excluding doorbell rings and lock unlocks). Supports both alarm pushes (`channel_type: 1`) and doorbell/peephole call pushes (`channel_type: 14`, such as DP2C rings with `soundType: 2701` / `sound: doorbell_ring`).
+- **New `event` platform entities:** Doorbell (`EventDeviceClass.DOORBELL`, `ring`) for video doorbells and smart peepholes (`BDoorBell`, `CatEye`, or doorbell capability) and Alarm (`alarm`, `ring`, `lock_unlocked`) for every camera (on doorbells/peepholes, filter by `event_type: alarm` for motion-only automations).
+- **Durable private token storage** in `.storage/ezviz_rtsp.tokens.<entry_id>` for rotating credentials and channel-99 push keys.
+
+### Fixed
+- **Post-2FA push registration reliability.** Skips redundant immediate session refresh right after a fresh channel-99 login/reauth, retries initial push registration once after 15 seconds if rejected before `push_state` is created, and logs credential-free push error reasons.
 
 ## [2.2.7] — 2026-12-22
 
