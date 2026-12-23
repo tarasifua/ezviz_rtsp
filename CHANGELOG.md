@@ -3,6 +3,13 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.3.0-beta2] — 2026-12-23
+
+### Fixed
+- **Skip redundant session refresh right after fresh channel-99 login/reauth.** Setup now reuses the just-minted session and `service_urls` instead of calling `refresh_credentials` immediately before push registration; subsequent restarts and reloads still refresh normally.
+- **Retry initial push registration once before giving up.** If `/v3/push/token` returns a registration rejection while `push_state` is still empty, the push manager waits 15 seconds and retries once automatically instead of requiring a Home Assistant restart.
+- **Include the credential-free error reason** in push failure log messages.
+
 ## [2.3.0-beta1] — 2026-12-23
 
 ### Breaking
