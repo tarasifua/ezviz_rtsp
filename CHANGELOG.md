@@ -3,6 +3,16 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.3.0-beta1] — 2026-12-23
+
+### Breaking
+- **Reauthentication required for instant push events.** Existing accounts keep polling normally after updating, while Home Assistant prompts to reauthenticate so the integration can switch to EZVIZ's channel-99 push session.
+
+### Added
+- **Instant push events via EZVIZ channel-99 MQTT (#13).** Fires `ezviz_rtsp_push_event` on the HA event bus with resolved `device_id`, and immediately updates `last_alarm_type_code`, `last_alarm_type_name`, `last_alarm_time`, `last_alarm_pic`, and `Motion_Trigger` (excluding doorbell rings and lock unlocks). Supports both alarm pushes (`channel_type: 1`) and doorbell/peephole call pushes (`channel_type: 14`).
+- **New `event` platform entities:** Doorbell (`EventDeviceClass.DOORBELL`, `ring`) for doorbells and smart peepholes (`BDoorBell`, `CatEye`, or doorbell capability) and Alarm (`alarm`, `ring`, `lock_unlocked`) for every camera.
+- **Durable private token storage** in `.storage` for rotating credentials and channel-99 push keys.
+
 ## [2.2.7] — 2026-12-22
 
 ### Changed
