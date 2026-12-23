@@ -2123,7 +2123,34 @@ async def test_async_to_mp4_falls_back_to_h264_when_stream_copy_fails(tmp_path) 
     assert calls[1][calls[1].index("-c:v") + 1] == "libx264"
 
 
-async def test_async_to_mp4_does_not_retry_on_audio_decode_error(tmp_path) -> None:
+async def test_async_to_mp4_retries_without_audio_on_audio_decode_error(tmp_path) -> None:
+    calls: list[tuple[str, ...]] = []
+    aac_err = (
+        "[aac @ 0x1] Prediction is not allowed in AAC-LC.\n"
+        "[aist#0:1/aac @ 0x2] [dec:aac @ 0x3] Decode error rate 0.745946 exceeds maximum 0.666667\n"
+        "[aist#0:1/aac @ 0x2] [dec:aac @ 0x3] Terminating thread with return code -1145393733\n"
+    )
+
+    async def fake_run(_bin, _ps, args, _target):
+        calls.append(args)
+        if "-an" in args:
+            return 0, ""
+        return 69, aac_err
+
+    with patch.object(rec_module, "_async_run_ffmpeg", side_effect=fake_run):
+        await rec_module._async_to_mp4(
+            "ffmpeg", _ps_pack_with_psm(0x24), "hevc", tmp_path / "clip.mp4"
+        )
+
+    assert len(calls) == 2
+    assert calls[0][calls[0].index("-c:v") + 1] == "copy"
+    assert "-map" in calls[0] and "0:a:0?" in calls[0]
+    assert calls[1][calls[1].index("-c:v") + 1] == "copy"
+    assert "-an" in calls[1]
+    assert "0:a:0?" not in calls[1]
+
+
+async def test_async_to_mp4_does_not_transcode_when_audio_fallback_fails(tmp_path) -> None:
     calls: list[tuple[str, ...]] = []
     aac_err = (
         "[aac @ 0x1] channel element 0.0 is not allocated\n"
@@ -2144,7 +2171,128 @@ async def test_async_to_mp4_does_not_retry_on_audio_decode_error(tmp_path) -> No
             "ffmpeg", _ps_pack_with_psm(0x1B), "hevc", tmp_path / "clip.mp4"
         )
 
-    assert len(calls) == 1
+    assert len(calls) == 2
+    assert calls[0][calls[0].index("-c:v") + 1] == "copy"
+    assert calls[1][calls[1].index("-c:v") + 1] == "copy"
+    assert "-an" in calls[1]
+
+
+def _adts_frame(payload: bytes) -> bytes:
+    """Wrap ``payload`` in a minimal valid 7-byte ADTS AAC-LC mono 44.1 kHz header."""
+    length = 7 + len(payload)
+    header = bytes(
+        [
+            0xFF,
+            0xF1,  # MPEG-4, layer 0, no CRC (7-byte header)
+            (1 << 6) | (4 << 2) | 0,  # AAC-LC, 44100 Hz, channel high bit 0
+            (1 << 6) | ((length >> 11) & 0x03),  # mono + frame_length bits 12..11
+            (length >> 3) & 0xFF,  # frame_length bits 10..3
+            ((length & 0x07) << 5) | 0x1F,  # frame_length bits 2..0 + buffer fullness
+            0xFC,  # 1 raw data block
+        ]
+    )
+    return header + payload
+
+
+def _ps_pack_with_audio_pes(payload: bytes, *, imkh: bool = False) -> bytes:
+    """Minimal MPEG-PS pack carrying an audio PES packet (0xC0)."""
+    pack = b"\x00\x00\x01\xba" + b"\x44\x00\x04\x00\x04\x01\x00\x00\x03\xf8"
+    pes_body = b"\x80\x00\x00" + payload
+    pes = b"\x00\x00\x01\xc0" + len(pes_body).to_bytes(2, "big") + pes_body
+    prefix = (b"IMKH" + b"\x00" * 36) if imkh else b""
+    return prefix + pack + pes
+
+
+def _encrypt_adts_in_ps(ps: bytes, code: str) -> bytes:
+    """Encrypt ADTS payloads inside MPEG-PS audio PES packets the way EZVIZ cameras do."""
+    from Crypto.Cipher import AES
+
+    from custom_components.ezviz_rtsp.pyezvizapi.streaming.media.crypto import media_aes_key
+    from custom_components.ezviz_rtsp.pyezvizapi.streaming.media.mpegps import (
+        _mpeg_ps_video_decrypt_ranges,
+        _pes_payload_start,
+    )
+
+    prefix, body = rec_module._strip_imkh(ps)
+    cipher = AES.new(media_aes_key(code), AES.MODE_ECB)
+    out = bytearray(body)
+    for packet in _mpeg_ps_video_decrypt_ranges(body):
+        if not 0xC0 <= packet.stream_id <= 0xDF:
+            continue
+        pos = _pes_payload_start(body, packet.start)
+        if pos is None:
+            continue
+        while pos < packet.end:
+            info = rec_module._adts_frame_info(body, pos, packet.end)
+            if info is None:
+                break
+            frame_end, header_len = info
+            au_start = pos + header_len
+            au = body[au_start:frame_end]
+            enc_len = len(au) - len(au) % 16
+            if enc_len:
+                out[au_start : au_start + enc_len] = cipher.encrypt(au[:enc_len])
+            pos = frame_end
+    return prefix + bytes(out)
+
+
+def test_decrypt_ps_audio_handles_imkh_and_truncated_tail() -> None:
+    frame = _adts_frame(b"0123456789abcdef" * 2 + b"tail")
+    clear_ps = _ps_pack_with_audio_pes(frame, imkh=True)
+    enc_ps = _encrypt_adts_in_ps(clear_ps, "SECRET")
+    assert enc_ps != clear_ps
+    assert rec_module._decrypt_ps_audio(enc_ps, "SECRET") == clear_ps
+
+    # A truncated second audio PES packet at EOF triggers the best-effort fallback
+    # while still decrypting the earlier complete ADTS packet cleanly.
+    truncated_tail = _ps_pack_with_audio_pes(frame[:-5], imkh=False)
+    dec_with_tail = rec_module._decrypt_ps_audio(enc_ps + truncated_tail, "SECRET")
+    assert dec_with_tail[: len(clear_ps)] == clear_ps
+
+
+async def test_async_decrypt_audio_if_needed_decisions(hass) -> None:
+    frame = _adts_frame(b"0123456789abcdef" * 2)
+    clear_ps = _ps_pack_with_audio_pes(frame, imkh=True)
+    enc_ps = _encrypt_adts_in_ps(clear_ps, "SECRET")
+
+    # Clear audio: probe returns (0, 0), second probe is skipped, bytes stay unchanged.
+    with patch.object(rec_module, "_async_probe_adts", return_value=(0, 0)) as probe:
+        out = await rec_module._async_decrypt_audio_if_needed(hass, "ffmpeg", clear_ps, "SECRET")
+    assert out == clear_ps
+    assert probe.call_count == 1
+
+    # Encrypted audio failing probe (rc=69) -> decrypted probe succeeds -> audio decrypted.
+    with patch.object(
+        rec_module, "_async_probe_adts", side_effect=[(69, 40), (0, 0)]
+    ) as probe:
+        out = await rec_module._async_decrypt_audio_if_needed(hass, "ffmpeg", enc_ps, "SECRET")
+    assert out == clear_ps
+    assert probe.call_count == 2
+
+    # Encrypted audio slipping under max_error_rate (rc=0, errors=12) -> still decrypted!
+    with patch.object(
+        rec_module, "_async_probe_adts", side_effect=[(0, 12), (0, 0)]
+    ) as probe:
+        out = await rec_module._async_decrypt_audio_if_needed(hass, "ffmpeg", enc_ps, "SECRET")
+    assert out == clear_ps
+    assert probe.call_count == 2
+
+    # Wrong key: decrypted probe still fails -> original bytes preserved.
+    with patch.object(
+        rec_module, "_async_probe_adts", side_effect=[(69, 40), (69, 38)]
+    ) as probe:
+        out = await rec_module._async_decrypt_audio_if_needed(hass, "ffmpeg", enc_ps, "WRONG")
+    assert out == enc_ps
+    assert probe.call_count == 2
+
+    # No code or non-ADTS payload: skips probing completely.
+    with patch.object(rec_module, "_async_probe_adts") as probe:
+        assert await rec_module._async_decrypt_audio_if_needed(hass, "ffmpeg", enc_ps, None) == enc_ps
+        assert (
+            await rec_module._async_decrypt_audio_if_needed(hass, "ffmpeg", b"PSDATA", "SECRET")
+            == b"PSDATA"
+        )
+    probe.assert_not_called()
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not installed")
@@ -2184,3 +2332,79 @@ async def test_async_to_mp4_real_ffmpeg_h264_mpegps_with_hevc_format(tmp_path) -
         target = tmp_path / f"clip_{fmt}.mp4"
         await rec_module._async_to_mp4(ffmpeg_bin, ps, fmt, target)
         assert target.is_file() and target.stat().st_size > 0
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg binary not installed")
+async def test_real_ffmpeg_encrypted_adts_audio_decrypted_and_fallback_without_key(
+    hass, tmp_path
+) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin is not None
+    # Generate a real H.264 video track and real ADTS AAC audio track, then pack
+    # them into an IMKH-prefixed MPEG-PS stream matching EZVIZ SD playback.
+    vid_proc = await asyncio.create_subprocess_exec(
+        ffmpeg_bin,
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=15",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-an", "-f", "mpeg", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    vid_ps, vid_err = await vid_proc.communicate()
+    assert vid_proc.returncode == 0, vid_err.decode(errors="replace")
+
+    aud_proc = await asyncio.create_subprocess_exec(
+        ffmpeg_bin,
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+        "-c:a", "aac", "-b:a", "64k", "-f", "adts", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    adts, aud_err = await aud_proc.communicate()
+    assert aud_proc.returncode == 0, aud_err.decode(errors="replace")
+
+    # Split ADTS into one frame per audio PES pack, interleaved after video.
+    audio_packs = bytearray()
+    pos = 0
+    while pos < len(adts):
+        info = rec_module._adts_frame_info(adts, pos, len(adts))
+        assert info is not None
+        frame_end, _ = info
+        audio_packs.extend(_ps_pack_with_audio_pes(adts[pos:frame_end], imkh=False))
+        pos = frame_end
+    clear_ps = b"IMKH" + b"\x00" * 36 + vid_ps.removesuffix(b"\x00\x00\x01\xb9") + bytes(audio_packs)
+    enc_ps = _encrypt_adts_in_ps(clear_ps, "ABCDEF")
+    assert enc_ps != clear_ps
+
+    # Clear audio must stay untouched when encryption key is provided.
+    assert (
+        await rec_module._async_decrypt_audio_if_needed(hass, ffmpeg_bin, clear_ps, "ABCDEF")
+        == clear_ps
+    )
+
+    # Encrypted audio is detected, decrypted, and converted with audio intact.
+    decrypted = await rec_module._async_decrypt_audio_if_needed(
+        hass, ffmpeg_bin, enc_ps, "ABCDEF"
+    )
+    assert decrypted == clear_ps
+    with_audio = tmp_path / "with_audio.mp4"
+    await rec_module._async_to_mp4(ffmpeg_bin, decrypted, "hevc", with_audio)
+    assert with_audio.is_file() and with_audio.stat().st_size > 0
+    # Confirm the resulting MP4 actually carries a decodable audio stream.
+    check = await asyncio.create_subprocess_exec(
+        ffmpeg_bin,
+        "-hide_banner", "-loglevel", "error",
+        "-i", str(with_audio), "-map", "0:a:0", "-f", "null", "-",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, check_err = await check.communicate()
+    assert check.returncode == 0, check_err.decode(errors="replace")
+
+    # Without decryption (e.g. corrupt/unreadable audio), _async_to_mp4 falls
+    # back to video-only (-an) instead of failing the recording outright.
+    without_audio = tmp_path / "without_audio.mp4"
+    await rec_module._async_to_mp4(ffmpeg_bin, enc_ps, "hevc", without_audio)
+    assert without_audio.is_file() and without_audio.stat().st_size > 0

@@ -1663,7 +1663,193 @@ def _ps_video_codec(ps: bytes) -> str | None:
     return _annexb_video_codec(bytes(video_es)) if video_es else None
 
 
-def ffmpeg_args(fmt: str, *, source_codec: str | None = None) -> tuple[str, ...]:
+_ADTS_PROBE_FRAMES = 32
+_ADTS_PROBE_TIMEOUT = 10
+_AES_BLOCK_SIZE = 16
+
+
+def _strip_imkh(ps: bytes) -> tuple[bytes, bytes]:
+    """Split a leading 40-byte Hikvision IMKH header from an MPEG-PS stream."""
+    from .cloud_stream import _IMKH_HEADER
+
+    if ps[:4] == b"IMKH" and len(ps) >= _IMKH_HEADER:
+        return ps[:_IMKH_HEADER], ps[_IMKH_HEADER:]
+    return b"", ps
+
+
+def _adts_frame_info(data: bytes, start: int, end: int) -> tuple[int, int] | None:
+    """Return ``(frame_end, header_length)`` for one complete ADTS frame, or None."""
+    if start + 7 > end:
+        return None
+    b0, b1, b2, b3, b4, b5, b6 = data[start : start + 7]
+    if b0 != 0xFF or (b1 & 0xF6) != 0xF0:
+        return None
+    header_length = 7 if (b1 & 1) else 9
+    frame_length = ((b3 & 3) << 11) | (b4 << 3) | (b5 >> 5)
+    if frame_length <= header_length or start + frame_length > end:
+        return None
+    if ((b2 >> 2) & 15) >= 13 or (b6 & 3):
+        return None
+    return start + frame_length, header_length
+
+
+def _extract_adts_sample(ps: bytes, max_frames: int = _ADTS_PROBE_FRAMES) -> bytes:
+    """Extract up to ``max_frames`` complete ADTS frames carrying >=1 AES block."""
+    from .pyezvizapi.streaming.media.mpegps import (
+        _mpeg_ps_video_decrypt_ranges,
+        _pes_payload_start,
+    )
+
+    _, body = _strip_imkh(ps)
+    sample = bytearray()
+    frames = 0
+    for packet in _mpeg_ps_video_decrypt_ranges(body):
+        if not 0xC0 <= packet.stream_id <= 0xDF:
+            continue
+        pos = _pes_payload_start(body, packet.start)
+        if pos is None:
+            continue
+        while pos < packet.end and frames < max_frames:
+            info = _adts_frame_info(body, pos, packet.end)
+            if info is None:
+                break
+            frame_end, header_length = info
+            if frame_end - (pos + header_length) >= _AES_BLOCK_SIZE:
+                sample.extend(body[pos:frame_end])
+                frames += 1
+            pos = frame_end
+        if frames >= max_frames:
+            break
+    return bytes(sample)
+
+
+def _decrypt_adts_frames(adts: bytes, code: str) -> bytes:
+    """Decrypt concatenated complete ADTS frames with the camera's media key."""
+    from .pyezvizapi.streaming.media.crypto import decrypt_aac_access_unit, media_aes_key
+
+    aes_key = media_aes_key(code)
+    out = bytearray(adts)
+    pos = 0
+    end = len(out)
+    while pos < end:
+        info = _adts_frame_info(adts, pos, end)
+        if info is None:
+            break
+        frame_end, header_length = info
+        au_start = pos + header_length
+        out[au_start:frame_end] = decrypt_aac_access_unit(adts[au_start:frame_end], aes_key)
+        pos = frame_end
+    return bytes(out)
+
+
+def _decrypt_ps_audio(ps: bytes, code: str) -> bytes:
+    """Decrypt ADTS AAC frames inside an MPEG-PS clip, preserving any IMKH header."""
+    from .pyezvizapi.exceptions import PyEzvizError
+    from .pyezvizapi.streaming.cloud.playback_audio import decrypt_playback_adts_audio
+    from .pyezvizapi.streaming.media.crypto import decrypt_aac_access_unit, media_aes_key
+    from .pyezvizapi.streaming.media.mpegps import (
+        _mpeg_ps_video_decrypt_ranges,
+        _pes_payload_start,
+    )
+
+    prefix, body = _strip_imkh(ps)
+    try:
+        return prefix + decrypt_playback_adts_audio(body, code)
+    except PyEzvizError:
+        pass
+    # Fall back to best-effort per-packet ADTS decryption when a short transfer
+    # leaves a truncated trailing audio PES packet that pyezvizapi's strict
+    # helper rejects.
+    aes_key = media_aes_key(code)
+    output = bytearray(body)
+    frames = 0
+    for packet in _mpeg_ps_video_decrypt_ranges(body):
+        if not 0xC0 <= packet.stream_id <= 0xDF:
+            continue
+        pos = _pes_payload_start(body, packet.start)
+        if pos is None:
+            continue
+        while pos < packet.end:
+            info = _adts_frame_info(body, pos, packet.end)
+            if info is None:
+                break
+            frame_end, header_length = info
+            au_start = pos + header_length
+            output[au_start:frame_end] = decrypt_aac_access_unit(
+                body[au_start:frame_end], aes_key
+            )
+            pos = frame_end
+            frames += 1
+    return prefix + bytes(output) if frames else ps
+
+
+async def _async_probe_adts(ffmpeg_bin: str, adts: bytes) -> tuple[int, int]:
+    """Decode a tiny ADTS sample with ffmpeg; return ``(returncode, error_lines)``."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            "-hide_banner", "-loglevel", "error",
+            "-f", "aac", "-i", "pipe:0",
+            "-f", "null", "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError:
+        return -1, 0
+    try:
+        async with asyncio.timeout(_ADTS_PROBE_TIMEOUT):
+            _, err = await proc.communicate(adts)
+    except TimeoutError:
+        return -1, 0
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+    rc = proc.returncode if proc.returncode is not None else -1
+    stderr = err.decode(errors="replace")
+    errors = sum(1 for line in stderr.splitlines() if line.strip())
+    return rc, errors
+
+
+async def _async_decrypt_audio_if_needed(
+    hass: HomeAssistant, ffmpeg_bin: str, ps: bytes, code: str | None
+) -> bytes:
+    """Decrypt SD ADTS AAC audio when it is encrypted independently of video.
+
+    EZVIZ SD playback can encrypt ADTS AAC payloads with the camera's media key
+    while leaving ADTS headers in the clear, or leave audio clear even when
+    video is encrypted. Probing a tiny ADTS sample avoids corrupting clear
+    audio and avoids double-transcoding video.
+    """
+    if not code:
+        return ps
+    sample = await hass.async_add_executor_job(_extract_adts_sample, ps)
+    if not sample:
+        return ps
+    raw_rc, raw_errors = await _async_probe_adts(ffmpeg_bin, sample)
+    if raw_rc < 0 or (raw_rc == 0 and raw_errors == 0):
+        return ps
+    decrypted_sample = await hass.async_add_executor_job(_decrypt_adts_frames, sample, code)
+    dec_rc, dec_errors = await _async_probe_adts(ffmpeg_bin, decrypted_sample)
+    if dec_rc == 0 and (raw_rc != 0 or dec_errors < raw_errors):
+        _LOGGER.debug(
+            "SD recording audio is encrypted (probe rc=%d->%d, errors=%d->%d); "
+            "decrypting ADTS audio",
+            raw_rc,
+            dec_rc,
+            raw_errors,
+            dec_errors,
+        )
+        return await hass.async_add_executor_job(_decrypt_ps_audio, ps, code)
+    return ps
+
+
+def ffmpeg_args(
+    fmt: str, *, source_codec: str | None = None, audio: bool = True
+) -> tuple[str, ...]:
     """ffmpeg output options for an MP4 of the chosen video format.
 
     Cameras that record H.264 (such as the DP2C) are stream-copied without the
@@ -1680,9 +1866,12 @@ def ffmpeg_args(fmt: str, *, source_codec: str | None = None) -> tuple[str, ...]
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
             "-pix_fmt", "yuv420p", "-profile:v", "high",
         )
+    audio_args: tuple[str, ...] = (
+        ("-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k") if audio else ("-an",)
+    )
     return (
         "-map", "0:v:0", *video,
-        "-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k",
+        *audio_args,
         "-movflags", "+faststart", "-f", "mp4",
     )
 
@@ -1710,9 +1899,10 @@ def _format_ffmpeg_stderr(stderr: str) -> str:
 def _is_audio_decode_error(stderr: str) -> bool:
     """Whether ffmpeg failed in audio decoding rather than video/muxer copy."""
     return (
-        ("[dec:aac" in stderr or "[aist#" in stderr)
+        ("[dec:aac" in stderr or "[aist#" in stderr or "[aac @" in stderr)
         and "Tag " not in stderr
         and "Could not write header" not in stderr
+        and "[mp4 @" not in stderr
     )
 
 
@@ -1747,33 +1937,56 @@ async def _async_run_ffmpeg(
 
 async def _async_to_mp4(ffmpeg_bin: str, ps: bytes, fmt: str, target: Path) -> None:
     source_codec = _ps_video_codec(ps)
-    args = ffmpeg_args(fmt, source_codec=source_codec)
-    returncode, stderr = await _async_run_ffmpeg(ffmpeg_bin, ps, args, target)
-    if returncode == 0:
-        return
-    # If stream-copying failed for a video/muxer reason (e.g. an unexpected
-    # codec or timestamps the MP4 muxer refuses to copy), fall back to
-    # re-encoding to H.264 instead of failing the recording outright.
-    if (
-        "-c:v" in args
-        and args[args.index("-c:v") + 1] == "copy"
-        and not _is_audio_decode_error(stderr)
-    ):
-        _LOGGER.warning(
-            "Recording stream copy failed (source=%s, format=%s, rc=%s); "
-            "retrying with H.264 transcoding: %s",
-            source_codec or "unknown",
-            fmt,
-            returncode,
-            _ffmpeg_error(stderr, returncode),
-        )
-        if formatted := _format_ffmpeg_stderr(stderr):
-            _LOGGER.debug("ffmpeg copy stderr:\n%s", formatted)
-        returncode, stderr = await _async_run_ffmpeg(
-            ffmpeg_bin, ps, ffmpeg_args("h264"), target
-        )
+    include_audio = True
+    transcoded = False
+    args = ffmpeg_args(fmt, source_codec=source_codec, audio=True)
+    while True:
+        returncode, stderr = await _async_run_ffmpeg(ffmpeg_bin, ps, args, target)
         if returncode == 0:
             return
+        # If ffmpeg failed decoding a corrupted or unreadable audio track, retry
+        # without audio so the recording stays watchable instead of failing outright.
+        if include_audio and _is_audio_decode_error(stderr):
+            _LOGGER.warning(
+                "Recording audio decoding failed (source=%s, format=%s, rc=%s); "
+                "retrying without audio: %s",
+                source_codec or "unknown",
+                fmt,
+                returncode,
+                _ffmpeg_error(stderr, returncode),
+            )
+            if formatted := _format_ffmpeg_stderr(stderr):
+                _LOGGER.debug("ffmpeg audio stderr:\n%s", formatted)
+            include_audio = False
+            args = (
+                ffmpeg_args("h264", audio=False)
+                if transcoded
+                else ffmpeg_args(fmt, source_codec=source_codec, audio=False)
+            )
+            continue
+        # If stream-copying failed for a video/muxer reason (e.g. an unexpected
+        # codec or timestamps the MP4 muxer refuses to copy), fall back to
+        # re-encoding to H.264 instead of failing the recording outright.
+        if (
+            not transcoded
+            and "-c:v" in args
+            and args[args.index("-c:v") + 1] == "copy"
+            and not _is_audio_decode_error(stderr)
+        ):
+            _LOGGER.warning(
+                "Recording stream copy failed (source=%s, format=%s, rc=%s); "
+                "retrying with H.264 transcoding: %s",
+                source_codec or "unknown",
+                fmt,
+                returncode,
+                _ffmpeg_error(stderr, returncode),
+            )
+            if formatted := _format_ffmpeg_stderr(stderr):
+                _LOGGER.debug("ffmpeg copy stderr:\n%s", formatted)
+            transcoded = True
+            args = ffmpeg_args("h264", audio=include_audio)
+            continue
+        break
     if formatted := _format_ffmpeg_stderr(stderr):
         _LOGGER.warning(
             "ffmpeg failed converting recording (source=%s, format=%s, rc=%s):\n%s",
@@ -2043,8 +2256,10 @@ async def _async_fetch(
         # Write beside the target and move it into place when ffmpeg is done, so a
         # reader never sees a half-written MP4.
         part = target.with_name(target.name + ".part")
+        ffmpeg_bin = ffmpeg_binary(hass)
         try:
-            await _async_to_mp4(ffmpeg_binary(hass), ps, fmt, part)
+            ps = await _async_decrypt_audio_if_needed(hass, ffmpeg_bin, ps, code)
+            await _async_to_mp4(ffmpeg_bin, ps, fmt, part)
             state["stage"] = "saving"
             await hass.async_add_executor_job(_replace_clip, part, target)
         except BaseException:
