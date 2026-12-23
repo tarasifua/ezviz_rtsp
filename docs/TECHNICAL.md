@@ -19,7 +19,8 @@ EZVIZ cloud to wake the camera and relays the stream.
                     ▼
         EZVIZ VTM relay ──► LiveSource (worker thread, pyezvizapi)
                                     │
-                    MPEG-PS frames  │  pack-split, optional H.265/AES decrypt
+                  MPEG-PS or RTP  │  detect transport, split/depacketize,
+                                  │  optional video/audio AES decrypt
                                     ▼
                               LiveStream (one per camera, shared)
                                     │
@@ -30,8 +31,11 @@ EZVIZ cloud to wake the camera and relays the stream.
 ```
 
 The whole stream is opened lazily — the first thing that asks for it starts it,
-and it closes a few seconds after the last reader leaves. Nothing polls a
-sleeping camera in the background.
+and it closes after the configurable linger period (10 seconds by default)
+after the last reader leaves. MPEG-PS relays are split into packs; RTP relays
+are depacketized and muxed back to MPEG-PS. The stream manager then fans the
+same camera session out to its readers. Nothing polls a sleeping camera in the
+background.
 
 The bundled card reads the integration's **own MJPEG picture view** through a
 short-lived **signed URL**, so a link that leaks (or a user you later remove)
@@ -61,29 +65,24 @@ sleep.
 
 ---
 
-## The card's picture shape
+## Snapshots and the card's picture shape
 
-The card sizes its picture box to the camera's own shape (a doorbell's 4:3 fills
-the card's width instead of leaving black bands). It cannot know that shape until
-the picture has loaded, so the box used to sit at the default 16:9 and grow a
-moment later — a small jump the reader saw on every dashboard open.
+Cloud snapshots are on demand. The camera entity, snapshot button, and card use
+the shared snapshot path, which throttles captures per camera (300 seconds by
+default for automatic requests). Automatic card snapshots can be disabled;
+explicit snapshot requests still use the cloud capture path. A sleeping camera
+may return error `2009` while waking, so the capture is retried once after five
+seconds. Captured picture URLs are shared with entities through the
+`SIGNAL_PICTURE_CAPTURED` dispatcher signal.
 
-The integration reads the shape from the picture it already fetches for the
-camera's thumbnail: the cloud-stored last-alarm picture, so no battery is spent.
-`picture.py` reads the JPEG header's frame size (`jpeg_size`), remembers it per
-serial (in Home Assistant's storage, `ezviz_rtsp.picture_shapes`) and hands it
-over:
-
-- on the **camera entity** as `serial`, `picture_width` and `picture_height`
-  attributes, and
-- in the **`ezviz_rtsp/devices`** answer as `picture_width` / `picture_height`.
-
-The card reads the shape before the picture loads, so the box is the right height
-from the first paint. It also remembers the shape in the browser
-(`localStorage`), which covers the first paint after a reload even before the
-entity state is read. A camera whose shape is not known yet is fetched once in
-the background when its entities are added, so the shape is usually there before
-a dashboard is opened.
+Picture dimensions come from the cloud-stored thumbnail, not a new camera
+request. `picture.py` parses JPEG SOF markers and stores each camera's shape in
+`.storage` (`ezviz_rtsp.picture_shapes`). The dimensions are exposed on camera
+entities and by `ezviz_rtsp/devices`; the card also caches them in browser
+`localStorage` to size the media box before the next image loads. If a camera's
+shape is not known yet, its existing thumbnail is inspected once when the
+camera entity is added. This avoids waking a battery camera just to measure its
+picture.
 
 ---
 
@@ -101,11 +100,10 @@ The MP4 is kept under `media/ezviz_rtsp/<year>/<month>/<day>/`, so a second play
 doesn't wake the camera again. The card reaches the file through a short-lived
 signed path, handed out by the websocket command that prepared it.
 
-The camera records **H.265/HEVC**. Safari (and the iOS/macOS Home Assistant
-apps) and most Chrome and Edge builds on Windows and macOS play it as is; the
-integration only repackages it as MP4. Firefox and browsers without HEVC get an
-**H.264** copy that Home Assistant converts with ffmpeg — a few seconds of CPU
-per clip on a Raspberry Pi 5.
+The card requests H.264 by default and can request HEVC. The integration uses
+ffmpeg to create the selected MP4 format; if HEVC playback fails in the card,
+it retries the clip as H.264. H.264 works across more browsers, while HEVC
+playback depends on browser and platform codec support.
 
 The SD index is in the camera's local time; the integration reads it in Home
 Assistant's time zone, so the two should match. A camera with video encryption
@@ -137,15 +135,15 @@ touch the camera:
   **Check the SD card for this month** is pressed, which is the only part that
   asks the camera. A day opened with recordings is marked and the mark saved in
   `.storage` (`ezviz_rtsp.sd_days`), so its dot is back after a restart.
-- A saved MP4's real duration is read from its `mvhd` box to spot a copy the
-  camera cut short. A file clearly shorter than the interval in its name (more
-  than about two and a half seconds, or 5% of a long clip, which covers the
-  camera closing an event file a little early) is fetched again automatically;
-  the verdict is remembered in `.storage`, so a restart does not fetch it again.
-  The transfer window grows with the recording, so a long clip is not cut off
-  while it is still arriving. The integration log
-  (`custom_components.ezviz_rtsp.recordings`) says how many seconds it received
-  and how many the index listed.
+- A saved MP4's real duration is read from its `mvhd` box to detect clips that
+  are clearly shorter than the indexed interval. A short transfer is retried
+  with a larger time budget, keeping the longest result; known short clips are
+  remembered in `.storage` (`ezviz_rtsp.short_clips`) to avoid repeating a
+  futile fetch after restart. Progress reports delivered and expected seconds.
+- Permanent clips live in `media/ezviz_rtsp/<year>/<month>/<day>/` and are
+  pruned daily according to `recordings_keep_days` (7 days by default; `0`
+  keeps them). The card can set `keep: false` to play a temporary copy under
+  the system temp directory; temporary clips expire after two hours.
 
 ### Error codes and retries
 
@@ -164,15 +162,60 @@ wait behind another download checks for a live view again once it gets its turn,
 so it refuses with the same message instead of fighting a stream someone started
 meanwhile.
 
-### Websocket API
+### WebSocket API
 
-Two websocket commands carry the recordings view, for anyone building their own
-UI:
+The integration registers seven commands for the bundled card and other UIs:
 
 | Command | Data | Returns |
 |---|---|---|
-| `ezviz_rtsp/recordings` | `serial`, optional `date` (`YYYY-MM-DD`, local; today by default), optional `refresh` | `date`, `today`, `complete`, and `recordings`: newest first, each with `begin`/`end` (UTC, `20261110T083702Z`), `start` (local ISO time) and `seconds` |
-| `ezviz_rtsp/recording/clip` | `serial`, `begin`, `end`, optional `format` (`h264` default, or `hevc`) | `url`: a signed path to the MP4, valid for an hour; waits until the clip is ready |
+| `ezviz_rtsp/devices` | — | Camera metadata, picture dimensions, and signed card MJPEG URLs |
+| `ezviz_rtsp/live/stop` | `serial` | Stops the shared live session immediately |
+| `ezviz_rtsp/live/status` | `serial` | Whether live start is waiting for an SD operation |
+| `ezviz_rtsp/recordings` | `serial`, optional local `date` (`YYYY-MM-DD`), optional `refresh` | Day list, newest first, with local start time and duration |
+| `ezviz_rtsp/recording/days` | `serial`, `month` (`YYYY-MM`), optional `scan` | Calendar days from local media and SD index/cache; `scan` queries the camera |
+| `ezviz_rtsp/recording/progress` | `serial`, `begin`, `end`, optional `format` | Active download/conversion stage, received/expected seconds, attempt, elapsed time |
+| `ezviz_rtsp/recording/clip` | `serial`, `begin`, `end`, optional `format` (`h264` default, or `hevc`), optional `keep` (default `true`) | Signed MP4 URL, selected format, and whether the file was saved permanently |
+
+The camera entity also exposes a `download_recording` service. It downloads the
+latest indexed recording, stores it in the media folder, and emits
+`SIGNAL_RECORDING_DOWNLOADED` so the latest-recording sensor can update.
+
+---
+
+## Instant push notifications (channel-99)
+
+EZVIZ's cloud push uses the channel-99 protocol implemented by the bundled
+`pyezvizapi` (`MQTTClient` + LBS handshake):
+
+- **Durable token storage (`tokens.py`):** Full account tokens (including the
+  32-character hex `feature_code`, `push_profile`, `service_urls`, and
+  `push_state` device/master keys) are stored atomically in a private Home
+  Assistant `Store` (`ezviz_rtsp.tokens.<entry_id>`). `TokenStore.save_from_worker()`
+  persists updates synchronously from `pyezvizapi`'s background thread before
+  the handshake advances, avoiding Home Assistant's delayed config-entry writes.
+- **Login & reauth (`config_flow.py`):** New logins and reauth use
+  `EzvizClient.enable_channel99()`, preserving the same generated `feature_code`
+  across the 2FA verification step. Right after a fresh login/reauth that already
+  minted a session and `service_urls`, setup skips a redundant immediate
+  `refresh_credentials` call before push registration; subsequent restarts and
+  reloads refresh normally. Legacy entries without `push_profile` keep polling
+  while triggering `entry.async_start_reauth(hass)`.
+- **Lifecycle & resilience (`push.py`):** `EzvizPushManager` starts
+  `client.get_mqtt_client().connect()` in an executor after platforms and devices
+  are registered, monitors `raise_if_failed()`, retries transient errors without
+  affecting polling, retries initial `/v3/push/token` registration once after
+  15 seconds if rejected before `push_state` exists, and triggers reauth on
+  session-expired fatal errors.
+- **Dispatch & entities (`coordinator.py`, `event.py`):** Incoming pushes on
+  the MQTT thread are copied onto the HA event loop, enriched with the resolved
+  `device_id` (`async_get_device_by_identifier`), merged into coordinator state,
+  and fired as `ezviz_rtsp_push_event`. Both CSV alarm pushes
+  (`channel_type == 1`) and doorbell/peephole call pushes (`channel_type == 14`
+  with `soundType == 2701` or `sound == "doorbell_ring"`) are normalized;
+  `devStatus` frames are ignored. Event-entity triggers are deduplicated by
+  `msgId`/`calling_id` and dispatched via `SIGNAL_PUSH_ALARM` (`EzvizAlarmEvent`)
+  and `SIGNAL_DOORBELL_EVENT` (`EzvizDoorbellEvent` for `BDoorBell`, `CatEye`,
+  and cameras advertising doorbell capabilities).
 
 ---
 
@@ -185,7 +228,7 @@ so it can hold only one version of a package — and a custom integration that
 requires a version the built-in one rules out is exactly what hassfest flags:
 
 ```
-[REQUIREMENTS] Requirement pyezvizapi==2.5.1 is incompatible with
+[REQUIREMENTS] Requirement pyezvizapi==2.9.1 is incompatible with
 pyezvizapi==1.0.5.0, which Home Assistant depends on.
 ```
 

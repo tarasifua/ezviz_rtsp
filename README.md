@@ -31,6 +31,8 @@ fresh picture on demand, or whenever a dashboard shows it (see
 [Fresh pictures on demand](#fresh-pictures-on-demand)).
 With an SD card in the camera, it can also list and play back the camera's
 recordings (see [Recordings on the SD card](#recordings-on-the-sd-card)).
+Alerts and doorbell rings arrive in under a second over EZVIZ's push channel
+(see [Instant push notifications & doorbell events](#instant-push-notifications--doorbell-events)).
 
 It is a fork of the **built-in** EZVIZ integration, so everything that one
 does still works here. It lives under its own domain, `ezviz_rtsp`, so it sits
@@ -563,6 +565,38 @@ authenticated picture view instead):
 ```
 http://<your-ha>:8123/api/ezviz_rtsp/mjpeg/<serial>?token=<stream token>
 ```
+
+---
+
+## Instant push notifications & doorbell events
+
+Alongside the 30-second cloud poll (kept as a fallback), the integration opens
+EZVIZ's push connection so doorbell rings and motion alerts reach Home Assistant
+in under a second:
+
+- **Doorbell event entity (`event.<camera>_doorbell`)** — added for video
+  doorbells and smart peepholes (such as the DP2C). Fires with `event_type: ring`
+  on **every** press — even two rings in a row — without triggering the
+  **Motion** binary sensor.
+- **Alarm event entity (`event.<camera>_alarm`)** — added for every camera.
+  Fires on push alerts with `event_type` set to `alarm`, `ring`, or
+  `lock_unlocked` (attributes carry `code`, `name`, `time`, `image`, `channel`,
+  and `event_id`). On doorbells and peepholes, `event.<camera>_alarm` also fires
+  with `event_type: ring`, so an automation watching only for motion should
+  filter on `event_type: alarm`.
+- **Immediate sensor & image updates** — `last_alarm_type_code`,
+  `last_alarm_type_name`, `last_alarm_time`, `last_alarm_pic` (and the **Last
+  motion image** entity), and `Motion_Trigger` (for non-ring alerts) update as
+  soon as a push arrives.
+- **Home Assistant bus event (`ezviz_rtsp_push_event`)** — every push message
+  also fires `ezviz_rtsp_push_event` on the HA event bus with the full decoded
+  payload and the resolved HA `device_id`.
+
+> **Upgrading from 2.2.x:** Instant push requires signing in once with EZVIZ's
+> push profile. Your cameras continue polling normally after updating while Home
+> Assistant prompts you to **Reauthenticate** under **Settings → Devices &
+> Services**; once you sign in again (including 2FA if enabled), push starts
+> automatically.
 
 ---
 
