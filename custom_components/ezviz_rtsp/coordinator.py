@@ -2,15 +2,20 @@
 
 import asyncio
 import logging
+from collections import OrderedDict
+from collections.abc import Mapping
+from copy import deepcopy
 from datetime import timedelta
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN
+from .const import DOMAIN, SIGNAL_DOORBELL_EVENT, SIGNAL_PUSH_ALARM
+from .push import parse_push_event
 from .pyezvizapi.client import EzvizClient
 from .pyezvizapi.exceptions import (
     EzvizAuthTokenExpired,
@@ -22,8 +27,11 @@ from .pyezvizapi.exceptions import (
 
 if TYPE_CHECKING:
     from .live import LiveStream
+    from .push import EzvizPushManager
+    from .tokens import TokenStore
 
 _LOGGER = logging.getLogger(__name__)
+_MAX_SEEN_PUSH_IDS = 1024
 
 type EzvizConfigEntry = ConfigEntry[EzvizDataUpdateCoordinator]
 
@@ -49,6 +57,10 @@ class EzvizDataUpdateCoordinator(DataUpdateCoordinator):
         # and the cards' automatic requests, so a press followed by a dashboard
         # opening does not wake the camera twice.
         self.snapshot_captures: dict[str, tuple[float | None, str | None]] = {}
+        # Durable token store & channel-99 push manager attached during setup.
+        self.token_store: TokenStore | None = None
+        self.push_manager: EzvizPushManager | None = None
+        self._seen_push_ids: OrderedDict[tuple[str, str], None] = OrderedDict()
         update_interval = timedelta(seconds=30)
 
         super().__init__(
@@ -79,3 +91,52 @@ class EzvizDataUpdateCoordinator(DataUpdateCoordinator):
             # DataUpdateCoordinator as an unexpected error and logs a traceback
             # every interval instead of a clean "update failed".
             raise UpdateFailed(f"The EZVIZ API did not answer in time: {error}") from error
+
+    @callback
+    def async_merge_push_event(
+        self, serial: str, event: Mapping[str, Any]
+    ) -> None:
+        """Merge an instant MQTT push payload into coordinator state and notify entities."""
+        if not self.data or serial not in self.data:
+            return
+
+        alarm = parse_push_event(serial, event)
+        if alarm is None:
+            return
+
+        changes: dict[str, Any] = {}
+        if alarm.code is not None:
+            changes["last_alarm_type_code"] = alarm.code
+        if alarm.name is not None:
+            changes["last_alarm_type_name"] = alarm.name
+        if alarm.time is not None:
+            changes["last_alarm_time"] = alarm.time
+        if alarm.image is not None:
+            changes["last_alarm_pic"] = alarm.image
+        if alarm.is_motion:
+            changes["Motion_Trigger"] = True
+
+        current = self.data[serial]
+        if changes and any(current.get(key) != val for key, val in changes.items()):
+            snapshot = dict(self.data)
+            updated = deepcopy(current)
+            updated.update(changes)
+            snapshot[serial] = updated
+            # Push is a partial observation: keep last_update_success and the
+            # polling schedule untouched while notifying listening entities.
+            self.data = snapshot
+            self.async_update_listeners()
+
+        if alarm.event_id is not None:
+            dedupe_key = (serial, alarm.event_id)
+            if dedupe_key in self._seen_push_ids:
+                return
+            self._seen_push_ids[dedupe_key] = None
+            while len(self._seen_push_ids) > _MAX_SEEN_PUSH_IDS:
+                self._seen_push_ids.popitem(last=False)
+
+        async_dispatcher_send(self.hass, SIGNAL_PUSH_ALARM.format(serial), alarm)
+        if alarm.event_type == "ring":
+            async_dispatcher_send(
+                self.hass, SIGNAL_DOORBELL_EVENT.format(serial), alarm
+            )

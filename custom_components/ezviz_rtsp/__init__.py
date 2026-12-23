@@ -8,7 +8,7 @@ from pathlib import Path
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http.server import StaticPathConfig
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
-from homeassistant.const import CONF_TIMEOUT, CONF_TYPE, CONF_URL, Platform
+from homeassistant.const import CONF_TIMEOUT, CONF_TYPE, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
@@ -21,8 +21,8 @@ from .const import (
     ATTR_TYPE_CLOUD,
     CARD_FILENAME,
     CARD_URL,
+    CONF_FEATURE_CODE,
     CONF_FFMPEG_ARGUMENTS,
-    CONF_RFSESSION_ID,
     CONF_SESSION_ID,
     DATA_CARD,
     DATA_CARD_LOCK,
@@ -37,6 +37,7 @@ from .coordinator import EzvizConfigEntry, EzvizDataUpdateCoordinator
 from .entity import normalize_mac
 from .live import async_close_live_streams, async_setup_live_streams
 from .picture import async_load_shapes
+from .push import EzvizPushManager
 from .pyezvizapi.client import EzvizClient
 from .pyezvizapi.exceptions import (
     EzvizAuthTokenExpired,
@@ -46,6 +47,7 @@ from .pyezvizapi.exceptions import (
     PyEzvizError,
 )
 from .recordings import async_close_store, async_setup_recordings
+from .tokens import TokenStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -56,6 +58,7 @@ PLATFORMS_BY_TYPE: dict[str, list] = {
         Platform.BINARY_SENSOR,
         Platform.BUTTON,
         Platform.CAMERA,
+        Platform.EVENT,
         Platform.IMAGE,
         Platform.LIGHT,
         Platform.NUMBER,
@@ -168,35 +171,51 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
         hass.config_entries.async_update_entry(entry, options=options)
 
     # Initialize EZVIZ cloud entities
+    loaded_token: dict | None = None
     if PLATFORMS_BY_TYPE[sensor_type]:
-        # Initiate reauth config flow if account token if not present.
-        if not entry.data.get(CONF_SESSION_ID):
+        token_store = TokenStore(hass, entry)
+        loaded_token = await token_store.async_load_or_migrate()
+
+        # Initiate reauth config flow if account token is not present.
+        if not loaded_token.get(CONF_SESSION_ID):
+            await token_store.async_close()
             raise ConfigEntryAuthFailed
 
         ezviz_client = EzvizClient(
-            token={
-                CONF_SESSION_ID: entry.data.get(CONF_SESSION_ID),
-                CONF_RFSESSION_ID: entry.data.get(CONF_RFSESSION_ID),
-                "api_url": entry.data.get(CONF_URL),
-            },
+            token=loaded_token,
             timeout=entry.options.get(CONF_TIMEOUT, DEFAULT_TIMEOUT),
+            on_token_updated=token_store.save_from_worker,
+            feature_code=loaded_token.get(CONF_FEATURE_CODE),
         )
 
         try:
             await hass.async_add_executor_job(ezviz_client.login)
 
         except (EzvizAuthTokenExpired, EzvizAuthVerificationCode) as error:
+            await token_store.async_close()
+            if hasattr(ezviz_client, "close_session"):
+                await hass.async_add_executor_job(ezviz_client.close_session)
             raise ConfigEntryAuthFailed from error
 
         except (InvalidURL, HTTPError, PyEzvizError) as error:
+            await token_store.async_close()
+            if hasattr(ezviz_client, "close_session"):
+                await hass.async_add_executor_job(ezviz_client.close_session)
             _LOGGER.error("Unable to connect to Ezviz service: %s", str(error))
             raise ConfigEntryNotReady from error
 
         coordinator = EzvizDataUpdateCoordinator(
             hass, entry, api=ezviz_client, api_timeout=entry.options[CONF_TIMEOUT]
         )
+        coordinator.token_store = token_store
 
-        await coordinator.async_config_entry_first_refresh()
+        try:
+            await coordinator.async_config_entry_first_refresh()
+        except Exception:
+            await token_store.async_close()
+            if hasattr(ezviz_client, "close_session"):
+                await hass.async_add_executor_job(ezviz_client.close_session)
+            raise
 
         entry.runtime_data = coordinator
         # Undo the devices an invalid MAC merged before it was validated, so the
@@ -228,6 +247,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
         entry, PLATFORMS_BY_TYPE[sensor_type]
     )
 
+    if sensor_type == ATTR_TYPE_CLOUD:
+        # Start instant push after platforms and devices are registered so
+        # incoming events immediately resolve device_id and update entities.
+        push_manager = EzvizPushManager(hass, entry, entry.runtime_data)
+        entry.runtime_data.push_manager = push_manager
+        push_manager.async_start(token=loaded_token)
+
     # Remove any existing last_alarm_pic sensor entities that were migrated away.
     if sensor_type == ATTR_TYPE_CLOUD:
         entity_registry = er.async_get(hass)
@@ -253,11 +279,20 @@ async def async_unload_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> bo
     sensor_type = entry.data[CONF_TYPE]
 
     if sensor_type == ATTR_TYPE_CLOUD:
+        if entry.runtime_data.push_manager is not None:
+            await entry.runtime_data.push_manager.async_stop()
         await async_close_live_streams(entry.runtime_data)
 
     unloaded = await hass.config_entries.async_unload_platforms(
         entry, PLATFORMS_BY_TYPE[sensor_type]
     )
+    if unloaded and sensor_type == ATTR_TYPE_CLOUD:
+        if entry.runtime_data.token_store is not None:
+            await entry.runtime_data.token_store.async_close()
+        if hasattr(entry.runtime_data.ezviz_client, "close_session"):
+            await hass.async_add_executor_job(
+                entry.runtime_data.ezviz_client.close_session
+            )
     if unloaded and sensor_type == ATTR_TYPE_CLOUD and not any(
         other.entry_id != entry.entry_id and other.data.get(CONF_TYPE) == ATTR_TYPE_CLOUD
         for other in hass.config_entries.async_loaded_entries(DOMAIN)
@@ -266,3 +301,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> bo
         # in the media folder until their retention sweeps them.
         await async_close_store(hass)
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> None:
+    """Clean up durable private token storage when a cloud account is removed."""
+    if entry.data.get(CONF_TYPE) == ATTR_TYPE_CLOUD:
+        await TokenStore(hass, entry).async_remove()

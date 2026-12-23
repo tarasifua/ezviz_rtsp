@@ -44,6 +44,7 @@ from .const import (
     CONF_AUTO_SNAPSHOT,
     CONF_CODE,
     CONF_CODES,
+    CONF_FEATURE_CODE,
     CONF_FFMPEG_ARGUMENTS,
     CONF_LINGER,
     CONF_MAX_SESSION,
@@ -55,6 +56,7 @@ from .const import (
     CONF_SNAPSHOT_INTERVAL,
     CONF_STREAM_ENABLED,
     CONF_STREAM_TOKEN,
+    CONF_TOKEN,
     CONF_TRANSCODE,
     DEFAULT_AUTO_SNAPSHOT,
     DEFAULT_CAMERA_USERNAME,
@@ -79,6 +81,7 @@ from .pyezvizapi.exceptions import (
     PyEzvizError,
 )
 from .pyezvizapi.test_cam_rtsp import TestRTSPAuth
+from .tokens import TokenStore, legacy_token_from_entry
 
 # A form-only field: it is not stored, it just asks for a new token on save.
 CONF_ROTATE_TOKEN = "rotate_token"
@@ -96,28 +99,31 @@ DEFAULT_OPTIONS = {
 def _validate_and_create_auth(
     data: dict, sms_code: str | int | None = None
 ) -> dict[str, Any]:
-    """Try to login to EZVIZ cloud account and return token.
+    """Try to login to EZVIZ cloud account with channel-99 push and return token.
 
     ``sms_code`` is the verification code EZVIZ sent when the account has
     two-step verification on; ``None`` on the first attempt.
     """
-    # Verify cloud credentials by attempting a login request with username and password.
-    # Return login token.
-
+    feature_code = data.get(CONF_FEATURE_CODE) or secrets.token_hex(16)
     ezviz_client = EzvizClient(
         data[CONF_USERNAME],
         data[CONF_PASSWORD],
         data[CONF_URL],
         data.get(CONF_TIMEOUT, DEFAULT_TIMEOUT),
+        feature_code=feature_code,
     )
 
-    ezviz_token = ezviz_client.login(sms_code=sms_code)
+    try:
+        ezviz_token = ezviz_client.enable_channel99(sms_code=sms_code)
+    finally:
+        ezviz_client.close_session()
 
     return {
         CONF_SESSION_ID: ezviz_token[CONF_SESSION_ID],
         CONF_RFSESSION_ID: ezviz_token[CONF_RFSESSION_ID],
         CONF_URL: ezviz_token["api_url"],
         CONF_TYPE: ATTR_TYPE_CLOUD,
+        CONF_TOKEN: dict(ezviz_token),
     }
 
 
@@ -146,39 +152,41 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _validate_and_create_camera_rtsp(self, data: dict) -> ConfigFlowResult:
         """Try DESCRIBE on RTSP camera with credentials."""
-
-        # Get EZVIZ cloud credentials from config entry
-        ezviz_token = {
-            CONF_SESSION_ID: None,
-            CONF_RFSESSION_ID: None,
-            "api_url": None,
-        }
-        ezviz_timeout = DEFAULT_TIMEOUT
-
-        for item in self._async_current_entries():
-            if item.data.get(CONF_TYPE) == ATTR_TYPE_CLOUD:
-                ezviz_token = {
-                    CONF_SESSION_ID: item.data.get(CONF_SESSION_ID),
-                    CONF_RFSESSION_ID: item.data.get(CONF_RFSESSION_ID),
-                    "api_url": item.data.get(CONF_URL),
-                }
-                ezviz_timeout = item.data.get(CONF_TIMEOUT, DEFAULT_TIMEOUT)
-
-        # Abort flow if user removed cloud account before adding camera.
-        if ezviz_token.get(CONF_SESSION_ID) is None:
+        cloud_entry = await self._async_cloud_entry()
+        if cloud_entry is None:
             return self.async_abort(reason="ezviz_cloud_account_missing")
 
-        ezviz_client = EzvizClient(token=ezviz_token, timeout=ezviz_timeout)
+        coordinator = getattr(cloud_entry, "runtime_data", None)
+        if coordinator is not None and hasattr(coordinator, "ezviz_client"):
+            live_client = coordinator.ezviz_client
 
-        def _login_wake_and_test() -> None:
-            # Login to create EZVIZ API instance.
-            ezviz_client.login()
-            # Wake hibernating camera.
-            ezviz_client.get_detection_sensibility(data[ATTR_SERIAL])
-            # Attempt an authenticated RTSP DESCRIBE request.
-            _test_camera_rtsp_creds(data)
+            def _wake_and_test() -> None:
+                live_client.get_detection_sensibility(data[ATTR_SERIAL])
+                _test_camera_rtsp_creds(data)
 
-        await self.hass.async_add_executor_job(_login_wake_and_test)
+            await self.hass.async_add_executor_job(_wake_and_test)
+        else:
+            saved_token = await TokenStore(self.hass, cloud_entry).async_load()
+            ezviz_token = saved_token or legacy_token_from_entry(cloud_entry)
+            if ezviz_token.get(CONF_SESSION_ID) is None:
+                return self.async_abort(reason="ezviz_cloud_account_missing")
+
+            ezviz_timeout = cloud_entry.options.get(CONF_TIMEOUT, DEFAULT_TIMEOUT)
+            ezviz_client = EzvizClient(
+                token=ezviz_token,
+                timeout=ezviz_timeout,
+                feature_code=ezviz_token.get(CONF_FEATURE_CODE),
+            )
+
+            def _login_wake_and_test() -> None:
+                try:
+                    ezviz_client.login()
+                    ezviz_client.get_detection_sensibility(data[ATTR_SERIAL])
+                    _test_camera_rtsp_creds(data)
+                finally:
+                    ezviz_client.close_session()
+
+            await self.hass.async_add_executor_job(_login_wake_and_test)
 
         return self.async_create_entry(
             title=data[ATTR_SERIAL],
@@ -223,9 +231,10 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
                 self.password = user_input[CONF_PASSWORD]
                 return await self.async_step_user_custom_url()
 
+            login_input = {**user_input, CONF_FEATURE_CODE: secrets.token_hex(16)}
             try:
                 auth_data = await self.hass.async_add_executor_job(
-                    _validate_and_create_auth, user_input
+                    _validate_and_create_auth, login_input
                 )
 
             except InvalidURL:
@@ -235,7 +244,7 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
 
             except EzvizAuthVerificationCode:
-                self._mfa_data = dict(user_input)
+                self._mfa_data = login_input
                 self._mfa_action = "create"
                 return await self.async_step_mfa()
 
@@ -275,12 +284,16 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
         auth_data = {}
 
         if user_input is not None:
-            user_input[CONF_USERNAME] = self.username
-            user_input[CONF_PASSWORD] = self.password
+            login_input = {
+                **user_input,
+                CONF_USERNAME: self.username,
+                CONF_PASSWORD: self.password,
+                CONF_FEATURE_CODE: secrets.token_hex(16),
+            }
 
             try:
                 auth_data = await self.hass.async_add_executor_job(
-                    _validate_and_create_auth, user_input
+                    _validate_and_create_auth, login_input
                 )
 
             except InvalidURL:
@@ -290,7 +303,7 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "cannot_connect"
 
             except EzvizAuthVerificationCode:
-                self._mfa_data = dict(user_input)
+                self._mfa_data = login_input
                 self._mfa_action = "create"
                 return await self.async_step_mfa()
 
@@ -452,18 +465,22 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="ezviz_cloud_account_missing")
 
         if user_input is not None:
-            user_input[CONF_URL] = entry.data[CONF_URL]
+            login_input = {
+                **user_input,
+                CONF_URL: entry.data[CONF_URL],
+                CONF_FEATURE_CODE: secrets.token_hex(16),
+            }
 
             try:
                 auth_data = await self.hass.async_add_executor_job(
-                    _validate_and_create_auth, user_input
+                    _validate_and_create_auth, login_input
                 )
 
             except InvalidHost, InvalidURL:
                 errors["base"] = "invalid_host"
 
             except EzvizAuthVerificationCode:
-                self._mfa_data = dict(user_input)
+                self._mfa_data = login_input
                 self._mfa_action = "reauth"
                 return await self.async_step_mfa()
 

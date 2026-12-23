@@ -33,8 +33,8 @@
           "password": "Password",
           "username": "E-mail or phone"
         },
-        "description": "Enter credentials to reauthenticate to EZVIZ cloud account",
-        "title": "Authentication expired"
+        "description": "Enter credentials to reauthenticate to EZVIZ cloud account and enable instant push notifications",
+        "title": "Authentication required"
       },
       "user": {
         "data": {
@@ -82,6 +82,29 @@
       },
       "download_recording": {
         "name": "Download latest recording"
+      }
+    },
+    "event": {
+      "alarm": {
+        "name": "Alarm",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "alarm": "Alarm",
+              "lock_unlocked": "Lock unlocked",
+              "ring": "Ring"
+            }
+          }
+        }
+      },
+      "doorbell": {
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Ring"
+            }
+          }
+        }
       }
     },
     "image": {

@@ -17,6 +17,11 @@
         "default": "mdi:camera"
       }
     },
+    "event": {
+      "alarm": {
+        "default": "mdi:bell-alert"
+      }
+    },
     "image": {
       "snapshot": {
         "default": "mdi:camera"

@@ -10,6 +10,8 @@ ATTR_TYPE_CLOUD = "EZVIZ_CLOUD_ACCOUNT"
 ATTR_TYPE_CAMERA = "CAMERA_ACCOUNT"
 CONF_SESSION_ID = "session_id"
 CONF_RFSESSION_ID = "rf_session_id"
+CONF_TOKEN = "token"  # transient hand-off from config/reauth flow to TokenStore
+CONF_FEATURE_CODE = "feature_code"
 CONF_EZVIZ_ACCOUNT = "ezviz_account"
 CONF_MFA = "mfa_code"  # only kept long enough to finish a login
 
@@ -62,6 +64,10 @@ SIGNAL_PICTURE_CAPTURED = "ezviz_rtsp_picture_captured_{}"
 # Download the camera's latest SD-card recording to the media folder on demand
 SERVICE_DOWNLOAD_RECORDING = "download_recording"
 SIGNAL_RECORDING_DOWNLOADED = "ezviz_rtsp_recording_downloaded_{}"
+# Instant push events delivered over EZVIZ's channel-99 MQTT connection
+EVENT_PUSH = f"{DOMAIN}_push_event"
+SIGNAL_PUSH_ALARM = "ezviz_rtsp_push_alarm_{}"
+SIGNAL_DOORBELL_EVENT = "ezviz_rtsp_doorbell_event_{}"
 DEFAULT_AUTO_SNAPSHOT = True
 DEFAULT_SNAPSHOT_INTERVAL = 300
 DEFAULT_RECORDINGS_KEEP_DAYS = 7
