@@ -3,6 +3,26 @@
 All notable changes to **Ezviz Cloud with Video** (`ezviz_rtsp`) are listed here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [2.4.0] — 2026-12-27
+
+### Added
+- **Doorbell leave messages.** Push leave-message alerts (`channel_type == 2`) now fire the `event.<camera>_alarm` entity with `event_type: leave_message`, and carry `leave_length`, `calling_type`, and `calling_status` attributes when present. They do not overwrite the last-alarm sensors or trigger motion.
+- **Richer intercom call pushes.** Doorbell/peephole call pushes are parsed with `pyezvizapi`'s `normalize_intercom_call()` (incoming calls only) and expose `calling_type` and `calling_status` attributes on `event.<camera>_alarm`.
+- **Immediate device-status updates.** `devStatus` pushes now update camera switches (such as status light, privacy, sleep, IR, floodlight) and camera defence (`alarm_notify`) immediately without wait for the next poll. v3 smart-lock status reports also fire `ezviz_rtsp_push_event` with normalized `lock_status` codes.
+- **Device and system pushes on the event bus.** Push messages with `channel_type` 3 (device) and 4 (system) now fire `ezviz_rtsp_push_event` with `device_id`, without altering alarm or motion state.
+
+### Changed
+- **Updated bundled `pyezvizapi` from `2.9.1` to `3.0.0`.** Brings mainland China (`ezviz-cn`) brand handling, login API version selection, intercom call and device-status push normalizers, camera events, and native/self-hosted media modules.
+
+### Fixed
+- **Reauthentication flow.** Reauth now prefers the newest regional `api_url` saved by token refresh, uses the entered username for the entry title, and reports MFA/PyEzviz errors as `invalid_auth` instead of raising.
+- **Push reliability.** Deduplicates events before mutating coordinator state, rejects pushes whose envelope/ext device serials conflict, validates numeric fields strictly, and guards MQTT client start/stop with a lock.
+- **Live stream cleanup.** Fixes close/cancel races, stale linger timers, blocked worker threads on close, concurrent view registration, and closes all streams safely on unload.
+- **Recordings and storage.** Fixes double-counted clip index entries, reads clip size via `fstat`, skips retention pruning when retention is disabled, deduplicates concurrent temp-clip requests, moves blocking file checks and MPEG-PS codec probing off the event loop, and clears recording caches on unload.
+- **Camera and picture handling.** Cleans up the snapshot throttle on cancellation, adds a 15-second timeout for alarm pictures, decrypts alarm images in the executor, handles missing `local_ip`/options, fixes JPEG dimension parsing for fill/stuffed bytes and scans, and fixes picture-shape caching races.
+- **Card and entity robustness.** Retries failed hls.js loads, avoids duplicate device requests, caches battery/timestamp rendering, guards calendar navigation while scanning, bypasses read cache on refresh, ignores stale MJPEG load events, safely handles unknown alarm-panel states, invalid sound modes, optional capabilities, and cancels siren auto-off timers on entity removal.
+- **Icon key for `alarm_sound_mod` sensor** now matches the entity key.
+
 ## [2.3.1] — 2026-12-23
 
 ### Fixed
