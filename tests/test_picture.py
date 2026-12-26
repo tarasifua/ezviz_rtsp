@@ -58,6 +58,19 @@ def test_jpeg_size_rejects_anything_else() -> None:
     assert jpeg_size(b"\xff\xd8\xff\xd9") is None  # no frame at all
 
 
+def test_jpeg_size_handles_fill_bytes_and_sos_stop() -> None:
+    # Multiple 0xFF fill bytes before a marker are valid per ITU-T T.81.
+    data = b"\xff\xd8\xff\xff\xff" + _jpeg(1920, 1080)[2:]
+    assert jpeg_size(data) == (1920, 1080)
+    # SOS (0xDA) before any SOF stops parsing cleanly.
+    assert jpeg_size(b"\xff\xd8\xff\xda\x00\x08\x01\x02\x03\x04\x05\x06") is None
+
+
+def test_shape_for_rejects_booleans(hass) -> None:
+    hass.data[DATA_SHAPES] = {"BK1": [True, False]}
+    assert shape_for(hass, "BK1") is None
+
+
 async def test_a_shape_is_remembered_and_persisted(hass) -> None:
     await async_load_shapes(hass)
     assert shape_for(hass, "BK1") is None

@@ -40,7 +40,7 @@ async def async_setup_entry(
     async_add_entities(
         EzvizSirenEntity(coordinator, camera, SIREN_ENTITY_TYPE)
         for camera in coordinator.data
-        for capability, value in coordinator.data[camera]["supportExt"].items()
+        for capability, value in (coordinator.data[camera].get("supportExt") or {}).items()
         if capability == str(SupportExt.SupportActiveDefense.value)
         if value != "0"
     )
@@ -79,6 +79,14 @@ class EzvizSirenEntity(EzvizBaseEntity, SirenEntity, RestoreEntity):
             self._delay_listener = evt.async_call_later(
                 self.hass, OFF_DELAY, self.off_delay_listener
             )
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel any pending auto-off timer when the entity is removed."""
+        if self._delay_listener is not None:
+            self._delay_listener()
+            self._delay_listener = None
+        await super().async_will_remove_from_hass()
 
     @override
     async def async_turn_off(self, **kwargs: Any) -> None:

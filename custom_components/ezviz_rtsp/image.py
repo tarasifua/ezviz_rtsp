@@ -95,19 +95,25 @@ class EzvizLastMotion(EzvizEntity, ImageEntity):
             return None
         if response := await self._fetch_url(url):
             image_data = response.content
-            if self.data.get("encrypted") and self.alarm_image_password is not None:
-                try:
-                    image_data = decrypt_image(
-                        response.content, self.alarm_image_password
-                    )
-                except PyEzvizError:
-                    _LOGGER.warning(
-                        "%s: Can't decrypt last alarm picture,"
-                        " looks like it was encrypted"
-                        " with other password",
-                        self.entity_id,
-                    )
-                    image_data = response.content
+            if self.data.get("encrypted"):
+                password = self.alarm_image_password
+                if password is None and (
+                    live := self.coordinator.live_streams.get(self._serial)
+                ) is not None:
+                    password = await live.async_code()
+                if password is not None:
+                    try:
+                        image_data = await self.hass.async_add_executor_job(
+                            decrypt_image, response.content, password
+                        )
+                    except PyEzvizError:
+                        _LOGGER.warning(
+                            "%s: Can't decrypt last alarm picture,"
+                            " looks like it was encrypted"
+                            " with other password",
+                            self.entity_id,
+                        )
+                        image_data = response.content
             # Learn the picture's shape from the bytes, so the card can size its
             # box before this picture loads (see picture.py).
             await async_remember_picture(self.hass, self._serial, image_data)

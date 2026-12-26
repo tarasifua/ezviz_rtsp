@@ -65,7 +65,7 @@ class EzvizAlarmEvent(EzvizEntity, EventEntity):
     ) -> None:
         super().__init__(coordinator, serial)
         self._attr_unique_id = f"{serial}_alarm"
-        self._attr_event_types = ["alarm", "ring", "lock_unlocked"]
+        self._attr_event_types = ["alarm", "ring", "lock_unlocked", "leave_message"]
 
     @override
     async def async_added_to_hass(self) -> None:

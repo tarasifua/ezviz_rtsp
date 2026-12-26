@@ -273,13 +273,8 @@ class LiveStream:
         if self.on_no_video is not None:
             self.on_no_video()
 
-    async def async_stop(self) -> bool:
-        """Close the stream now, without waiting for the release delay.
-
-        The session is normally held open for the linger time, so a quick
-        re-open does not wake the camera again. SD-card playback needs the
-        camera to itself, so the card asks for the session to go at once.
-        """
+    async def _async_cancel(self) -> bool:
+        """Cancel timers and the running stream task, returning whether one was active."""
         if self._linger is not None:
             self._linger.cancel()
             self._linger = None
@@ -291,34 +286,30 @@ class LiveStream:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        # A task cancelled before it ran never told its readers. Forget it only
-        # if it is still ours: a new reader may have started another task while
-        # this one was being awaited, and that one must stay tracked.
+        # A task cancelled before it ran never told its readers. Forget it and
+        # notify readers only if it is still ours: a new reader may have started
+        # another task while this one was being awaited.
         if self._task is task:
             self._task = None
-        for queue in self._readers:
-            queue.put_nowait(None)
+            for queue in self._readers:
+                queue.put_nowait(None)
+        return True
+
+    async def async_stop(self) -> bool:
+        """Close the stream now, without waiting for the release delay.
+
+        The session is normally held open for the linger time, so a quick
+        re-open does not wake the camera again. SD-card playback needs the
+        camera to itself, so the card asks for the session to go at once.
+        """
+        if not await self._async_cancel():
+            return False
         _LOGGER.info("Live view of %s stopped (the camera is needed elsewhere)", self.serial)
         return True
 
     async def async_close(self) -> None:
         """Close the stream now (the entry is unloading)."""
-        if self._linger is not None:
-            self._linger.cancel()
-            self._linger = None
-        if self._deadline is not None:
-            self._deadline.cancel()
-            self._deadline = None
-        if (task := self._task) is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            # A task cancelled before it ran never told its readers. Forget it
-            # only if it is still the one we cancelled.
-            if self._task is task:
-                self._task = None
-            for queue in self._readers:
-                queue.put_nowait(None)
+        await self._async_cancel()
 
     async def _run(self) -> None:
         """Play the VTM stream and hand each pack to every reader."""
@@ -409,6 +400,9 @@ class LiveStream:
             end = EzvizStreamError(str(err) or type(err).__name__)
         finally:
             self._task = None
+            if self._linger is not None:
+                self._linger.cancel()
+                self._linger = None
             if self._deadline is not None:
                 self._deadline.cancel()
                 self._deadline = None
@@ -487,7 +481,8 @@ async def _pipe_frames(
         feeder.cancel()
         await asyncio.gather(feeder, return_exceptions=True)
         if proc.returncode is None:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
         await proc.wait()
     return response
 
@@ -685,11 +680,11 @@ def async_setup_live_streams(
     The stream does nothing until it is read, so building one per camera is free.
     """
     if not hass.data.get(DATA_LIVE_VIEW):
-        hass.data[DATA_LIVE_VIEW] = True
         hass.http.register_view(LiveStreamView())
         hass.http.register_view(LiveMjpegView())
         hass.http.register_view(LiveCardMjpegView())
         hass.http.register_view(RecordingClipView())
+        hass.data[DATA_LIVE_VIEW] = True
 
     options = dict(entry.options)
     token = options.get(CONF_STREAM_TOKEN)
@@ -723,7 +718,7 @@ def async_setup_live_streams(
     # How long the stream is held open after the last viewer leaves, so a quick
     # re-open does not wake the camera again (0 closes it at once).
     linger = float(entry.options.get(CONF_LINGER, LINGER))
-    for serial, value in coordinator.data.items():
+    for serial, value in (coordinator.data or {}).items():
         def _code(serial: str = serial) -> str | None:
             return entry.options.get(CONF_CODES, {}).get(serial)
 
@@ -748,5 +743,7 @@ def async_setup_live_streams(
 
 async def async_close_live_streams(coordinator: EzvizDataUpdateCoordinator) -> None:
     """Close every cloud stream of an entry (it is unloading)."""
-    for stream in coordinator.live_streams.values():
-        await stream.async_close()
+    if coordinator.live_streams:
+        await asyncio.gather(
+            *(stream.async_close() for stream in coordinator.live_streams.values())
+        )

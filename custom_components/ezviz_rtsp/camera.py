@@ -9,7 +9,6 @@ import aiohttp
 import probatio as vol
 from homeassistant.components import ffmpeg
 from homeassistant.components.camera import Camera, CameraEntityFeature
-from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.components.stream import CONF_USE_WALLCLOCK_AS_TIMESTAMPS
 from homeassistant.config_entries import SOURCE_INTEGRATION_DISCOVERY
 from homeassistant.const import CONF_IP_ADDRESS, CONF_PASSWORD, CONF_USERNAME
@@ -125,6 +124,9 @@ async def async_request_snapshot(
         # a failed capture must not hold off the next try
         coordinator.snapshot_captures[serial] = (started, last_url)
         raise HomeAssistantError(f"Cannot capture picture: {err}") from err
+    except BaseException:
+        coordinator.snapshot_captures[serial] = (started, last_url)
+        raise
 
     pic_url = _first_image_url(result)
     if not pic_url:
@@ -149,32 +151,40 @@ async def async_setup_entry(
 
     for camera, value in coordinator.data.items():
         camera_rtsp_entry = rtsp_entry(hass, camera)
+        local_ip = value.get("local_ip")
+        local_rtsp_port = value.get("local_rtsp_port", 554)
 
         if camera_rtsp_entry is not None:
-            ffmpeg_arguments = camera_rtsp_entry.options[CONF_FFMPEG_ARGUMENTS]
+            ffmpeg_arguments = camera_rtsp_entry.options.get(
+                CONF_FFMPEG_ARGUMENTS, DEFAULT_FFMPEG_ARGUMENTS
+            )
             camera_username = camera_rtsp_entry.data[CONF_USERNAME]
             camera_password = camera_rtsp_entry.data[CONF_PASSWORD]
 
-            camera_rtsp_stream = f"rtsp://{camera_username}:{camera_password}@{value['local_ip']}:{value['local_rtsp_port']}{ffmpeg_arguments}"
+            camera_rtsp_stream = (
+                f"rtsp://{camera_username}:{camera_password}@{local_ip}:{local_rtsp_port}{ffmpeg_arguments}"
+                if local_ip
+                else None
+            )
             _LOGGER.debug(
                 "Configuring Camera %s with ip: %s rtsp port: %s ffmpeg arguments: %s",
                 camera,
-                value["local_ip"],
-                value["local_rtsp_port"],
+                local_ip,
+                local_rtsp_port,
                 ffmpeg_arguments,
             )
 
         else:
             # No local RTSP: play the camera through the EZVIZ cloud instead.
             # Battery cameras never answer RTSP, so don't ask for credentials.
-            if not is_battery_camera(value):
+            if not is_battery_camera(value) and local_ip:
                 discovery_flow.async_create_flow(
                     hass,
                     DOMAIN,
                     context={"source": SOURCE_INTEGRATION_DISCOVERY},
                     data={
                         ATTR_SERIAL: camera,
-                        CONF_IP_ADDRESS: value["local_ip"],
+                        CONF_IP_ADDRESS: local_ip,
                     },
                 )
 
@@ -199,7 +209,7 @@ async def async_setup_entry(
                 camera_username,
                 camera_password,
                 camera_rtsp_stream,
-                value["local_rtsp_port"],
+                local_rtsp_port,
                 ffmpeg_arguments,
                 use_cloud=camera_rtsp_entry is None,
             )
@@ -266,7 +276,6 @@ class EzvizCamera(EzvizEntity, Camera):
         self._rtsp_stream = camera_rtsp_stream
         self._local_rtsp_port = local_rtsp_port
         self._ffmpeg_arguments = ffmpeg_arguments
-        self._ffmpeg = get_ffmpeg_manager(hass)
         self._use_cloud = use_cloud
         self._live: LiveStream | None = coordinator.live_streams.get(serial)
         self._attr_unique_id = serial
@@ -282,7 +291,10 @@ class EzvizCamera(EzvizEntity, Camera):
         # its box before the picture loads. The picture is cloud-stored, so this
         # costs no battery, and it is skipped when the shape is already known.
         if self._use_cloud and shape_for(self.hass, self._serial) is None:
-            self.hass.async_create_task(self.async_learn_picture())
+            self.hass.async_create_background_task(
+                self.async_learn_picture(),
+                f"{DOMAIN}_learn_picture_{self._serial}",
+            )
 
     async def async_learn_picture(self) -> None:
         """Fetch the camera's last picture once to learn its shape."""
@@ -366,7 +378,7 @@ class EzvizCamera(EzvizEntity, Camera):
         """
         if self._use_cloud:
             return await self._async_cloud_still()
-        if self._rtsp_stream is None:
+        if not self._rtsp_stream:
             return None
         return await ffmpeg.async_get_image(
             self.hass, self._rtsp_stream, width=width, height=height
@@ -379,11 +391,13 @@ class EzvizCamera(EzvizEntity, Camera):
             return None
         try:
             session = async_get_clientsession(self.hass)
-            async with session.get(url) as resp:
+            async with session.get(
+                url, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
                 if resp.status != 200:
                     return None
                 content = await resp.read()
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.debug("No alarm picture for %s: %s", self._serial, err)
             return None
         if (
@@ -392,7 +406,9 @@ class EzvizCamera(EzvizEntity, Camera):
             and (code := await self._live.async_code()) is not None
         ):
             try:
-                content = decrypt_image(content, code)
+                content = await self.hass.async_add_executor_job(
+                    decrypt_image, content, code
+                )
             except PyEzvizError as err:
                 _LOGGER.debug("Could not decrypt the alarm picture of %s: %s", self._serial, err)
         # Learn the picture's shape from the bytes, so the card can size its box

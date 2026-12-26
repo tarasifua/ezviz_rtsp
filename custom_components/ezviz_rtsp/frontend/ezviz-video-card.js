@@ -70,14 +70,19 @@ const loadHls = () => {
   if (window.Hls) return Promise.resolve(window.Hls);
   hlsLoading ||= new Promise((resolve, reject) => {
     const script = document.createElement("script");
+    const fail = () => {
+      hlsLoading = null;
+      script.remove();
+      reject(new Error("hls.js"));
+    };
     try {
       script.src = new URL(HLS_SCRIPT, import.meta.url).toString();
     } catch {
-      reject(new Error("hls.js"));
+      fail();
       return;
     }
-    script.onload = () => (window.Hls ? resolve(window.Hls) : reject(new Error("hls.js")));
-    script.onerror = () => reject(new Error("hls.js"));
+    script.onload = () => (window.Hls ? resolve(window.Hls) : fail());
+    script.onerror = fail;
     document.head.appendChild(script);
   });
   return hlsLoading;
@@ -92,7 +97,6 @@ const STRINGS = /* translations */ {
     "loading": "Loading…",
     "live": "Live",
     "idle": "Tap to watch",
-    "no_video": "Stopped after {s} s",
     "no_start": "The camera sent no video. It may still be waking up — try again.",
     "no_entity": "Camera not found in this account",
     "could_not_start": "Couldn't start the video: {msg}",
@@ -169,7 +173,6 @@ const STRINGS = /* translations */ {
     "loading": "Завантаження…",
     "live": "Наживо",
     "idle": "Торкніться, щоб дивитися",
-    "no_video": "Зупинено через {s} с",
     "no_start": "Камера не надіслала відео. Можливо, ще прокидається — спробуйте ще раз.",
     "no_entity": "Камеру не знайдено в цьому акаунті",
     "could_not_start": "Не вдалося запустити відео: {msg}",
@@ -617,6 +620,10 @@ class EzvizVideoCard extends HTMLElement {
     this._posterShown = undefined;
     this._posterEl = null;
     this._whenEl = null;
+    this._whenCacheKey = undefined;
+    this._whenCacheText = "";
+    this._batteryShown = undefined;
+    this._devicesPromise = null;
     // The picture box's shape, learned from the camera's own picture before the
     // first clip plays, so the card never changes height under the reader. It
     // also survives a rebuild, so switching a day does not resize the card.
@@ -718,7 +725,6 @@ class EzvizVideoCard extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     const lang = pickLang(hass);
-    if (first && lang !== this._lang && !this._video) this._lang = lang;
     if (!this._devices) this._loadDevices();
     if (first || lang !== this._lang) {
       this._lang = lang;
@@ -867,17 +873,24 @@ class EzvizVideoCard extends HTMLElement {
   async _loadDevices(force = false) {
     if (!this._hass) return;
     if (this._devices && !force) return;
-    try {
-      this._devices = await this._hass.callWS({ type: "ezviz_rtsp/devices" });
-    } catch {
-      this._devices = [];
-    }
-    // The picture URL from this call is a short-lived signed URL, so forget the
-    // resolved device and pick it up fresh.
-    this._device = undefined;
-    // Re-fill the header name/icon now that devices are known.
-    if (this._state === "idle" && !this._video) this._render();
-    this._syncBattery();
+    if (!force && this._devicesPromise) return this._devicesPromise;
+    const req = (async () => {
+      try {
+        this._devices = await this._hass.callWS({ type: "ezviz_rtsp/devices" });
+      } catch {
+        this._devices = [];
+      } finally {
+        if (this._devicesPromise === req) this._devicesPromise = null;
+      }
+      // The picture URL from this call is a short-lived signed URL, so forget the
+      // resolved device and pick it up fresh.
+      this._device = undefined;
+      // Re-fill the header name/icon now that devices are known.
+      if (this._state === "idle" && !this._video) this._render();
+      this._syncBattery();
+    })();
+    this._devicesPromise = req;
+    return req;
   }
 
   _findDevice() {
@@ -1058,10 +1071,14 @@ class EzvizVideoCard extends HTMLElement {
     if (!this._config?.show_timestamp) return "";
     const picture = this._poster();
     if (!picture?.ts) return "";
-    return new Date(picture.ts).toLocaleString([], {
+    const key = `${this._lang}|${picture.ts}`;
+    if (this._whenCacheKey === key) return this._whenCacheText;
+    this._whenCacheKey = key;
+    this._whenCacheText = new Date(picture.ts).toLocaleString([], {
       dateStyle: "short",
       timeStyle: "short",
     });
+    return this._whenCacheText;
   }
 
   // Whether the media area is showing video (the live stream or an SD-card
@@ -1108,23 +1125,21 @@ class EzvizVideoCard extends HTMLElement {
   _syncBattery() {
     const el = this._header?.battery;
     if (!el) return;
-    if (!this._config?.show_battery) {
-      el.replaceChildren();
-      el.hidden = true;
-      return;
-    }
-    const level = this._batteryLevel();
-    if (level === null) {
+    const rawLevel = this._config?.show_battery ? this._batteryLevel() : null;
+    const shown = rawLevel === null ? null : Math.round(rawLevel);
+    if (shown === this._batteryShown) return;
+    this._batteryShown = shown;
+    if (shown === null) {
       el.replaceChildren();
       el.hidden = true;
       return;
     }
     el.hidden = false;
-    el.classList.toggle("low", level <= 20);
+    el.classList.toggle("low", shown <= 20);
     const icon = document.createElement("ha-icon");
-    icon.setAttribute("icon", this._batteryIcon(level));
+    icon.setAttribute("icon", this._batteryIcon(shown));
     const text = document.createElement("span");
-    text.textContent = `${Math.round(level)}%`;
+    text.textContent = `${shown}%`;
     el.replaceChildren(icon, text);
   }
 
@@ -1280,6 +1295,7 @@ class EzvizVideoCard extends HTMLElement {
       }, 0);
     }
     this._header = { tile, primary, secondary, dot, status, battery };
+    this._batteryShown = undefined;
     this._syncBattery();
     keepPlace();
     setTimeout(keepPlace, 0);
@@ -1490,7 +1506,7 @@ class EzvizVideoCard extends HTMLElement {
     // for "today" until it tells us.
     const readDay = this._day || this._today || localDay(new Date());
     const readKey = `${serial}|${readDay}`;
-    let read = this._reads.get(readKey);
+    let read = refresh ? undefined : this._reads.get(readKey);
     if (!read) {
       const msg = { type: "ezviz_rtsp/recordings", serial, refresh };
       if (this._day) msg.date = this._day;
@@ -1643,7 +1659,8 @@ class EzvizVideoCard extends HTMLElement {
       this._recButton(
         "mdi:chevron-left",
         t(lang, "rec_prev_month"),
-        () => this._shiftCalendarMonth(-1)
+        () => this._shiftCalendarMonth(-1),
+        this._scanningDays
       ),
       title,
       this._recButton(
@@ -2031,7 +2048,7 @@ class EzvizVideoCard extends HTMLElement {
       video.onloadedmetadata = () => {
         // The camera's index can be a second or two off the file it sends;
         // once the player knows the real length, show that in the row.
-        if (this._selected !== rec) return;
+        if (!sameRecording(this._selected, rec)) return;
         // _fitMediaTo follows its own height change with the scroll.
         this._fitMediaTo(video);
         const seconds = Math.round(video.duration);
@@ -2046,7 +2063,7 @@ class EzvizVideoCard extends HTMLElement {
         }
       };
       video.onerror = () => {
-        if (this._clipFormat === "hevc" && this._selected === rec) {
+        if (this._clipFormat === "hevc" && sameRecording(this._selected, rec)) {
           this._playRecording(rec, true);
         }
       };
@@ -2526,6 +2543,7 @@ class EzvizVideoCard extends HTMLElement {
     // 'load' fires when the first frame of the multipart stream is in; the open
     // connection then keeps replacing the picture as the camera sends more.
     img.addEventListener("load", () => {
+      if (gen !== this._gen) return;
       this._fitMediaTo(img);
       this._onStarted(gen, lang);
     });
@@ -2711,13 +2729,18 @@ class EzvizVideoCardEditor extends HTMLElement {
   }
 
   async _loadDevices() {
-    if (this._devices || !this._hass) return;
-    try {
-      this._devices = await this._hass.callWS({ type: "ezviz_rtsp/devices" });
-    } catch {
-      this._devices = [];
-    }
-    this._render();
+    if (this._devices || this._devicesPromise || !this._hass) return;
+    this._devicesPromise = (async () => {
+      try {
+        this._devices = await this._hass.callWS({ type: "ezviz_rtsp/devices" });
+      } catch {
+        this._devices = [];
+      } finally {
+        this._devicesPromise = null;
+      }
+      this._render();
+    })();
+    return this._devicesPromise;
   }
 
   _render() {

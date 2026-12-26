@@ -91,6 +91,7 @@
           "event_type": {
             "state": {
               "alarm": "Alarm",
+              "leave_message": "Leave message",
               "lock_unlocked": "Lock unlocked",
               "ring": "Ring"
             }

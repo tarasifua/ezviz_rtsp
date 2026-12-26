@@ -920,18 +920,17 @@ def test_camera_uses_the_cloud_stream_without_rtsp() -> None:
     hass.config.api.port = 8123
     coordinator = _coordinator()
     coordinator.live_streams = {"BK1": LiveStream(hass, coordinator, "BK1", 1, lambda: None)}
-    with patch("custom_components.ezviz_rtsp.camera.get_ffmpeg_manager"):
-        camera = EzvizCamera(
-            hass,
-            coordinator,
-            "BK1",
-            "admin",
-            None,
-            "",
-            554,
-            "/Streaming/Channels/102",
-            use_cloud=True,
-        )
+    camera = EzvizCamera(
+        hass,
+        coordinator,
+        "BK1",
+        "admin",
+        None,
+        "",
+        554,
+        "/Streaming/Channels/102",
+        use_cloud=True,
+    )
     assert camera._attr_supported_features is not None
     camera.hass = hass
     camera.entity_id = "camera.door"
@@ -952,10 +951,9 @@ def test_battery_camera_is_detected() -> None:
 def _cloud_camera(coordinator, hass) -> object:
     from custom_components.ezviz_rtsp.camera import EzvizCamera
 
-    with patch("custom_components.ezviz_rtsp.camera.get_ffmpeg_manager"):
-        camera = EzvizCamera(
-            hass, coordinator, "BK1", "admin", None, "", 554, "/x", use_cloud=True
-        )
+    camera = EzvizCamera(
+        hass, coordinator, "BK1", "admin", None, "", 554, "/x", use_cloud=True
+    )
     camera.hass = hass
     return camera
 
@@ -1519,3 +1517,84 @@ async def test_options_snapshots_form_shows_the_current_options() -> None:
     result = await flow.async_step_snapshots()
     assert result["type"] == "form"
     assert result["step_id"] == "snapshots"
+
+
+async def test_config_flow_custom_url_uses_stored_username_for_title() -> None:
+    from custom_components.ezviz_rtsp.config_flow import EzvizConfigFlow
+
+    flow = EzvizConfigFlow()
+    flow.hass = _hass()
+    flow.username = "user@example.com"
+    flow.password = "secret"
+    auth_data = {
+        "session_id": "s1",
+        "rf_session_id": "r1",
+        "url": "apiisgp.ezvizlife.com",
+        "type": "EZVIZ_CLOUD_ACCOUNT",
+        "token": {"session_id": "s1"},
+    }
+    with patch(
+        "custom_components.ezviz_rtsp.config_flow._validate_and_create_auth",
+        return_value=auth_data,
+    ):
+        result = await flow.async_step_user_custom_url({"url": "apiisgp.ezvizlife.com"})
+
+    assert result["type"] == "create_entry"
+    assert result["title"] == "user@example.com"
+
+
+async def test_last_motion_image_decrypts_cloud_camera_with_stored_code() -> None:
+    from custom_components.ezviz_rtsp.image import EzvizLastMotion
+
+    hass = _hass()
+    hass.config_entries.async_entry_for_domain_unique_id.return_value = None
+    coordinator = _coordinator()
+    coordinator.data["BK1"]["encrypted"] = True
+    coordinator.live_streams = {
+        "BK1": LiveStream(hass, coordinator, "BK1", 1, lambda: "ABCDEF", encrypted=True)
+    }
+    entity = EzvizLastMotion(hass, coordinator, "BK1")
+    entity.hass = hass
+    entity.entity_id = "image.door_last_motion_image"
+    fake_resp = MagicMock(content=b"ENCRYPTED")
+    entity._fetch_url = AsyncMock(return_value=fake_resp)
+
+    with (
+        patch(
+            "custom_components.ezviz_rtsp.image.decrypt_image",
+            return_value=b"DECRYPTED",
+        ) as decrypt,
+        patch(
+            "custom_components.ezviz_rtsp.image.async_remember_picture",
+            new=AsyncMock(),
+        ),
+    ):
+        img = await entity._async_load_image_from_url("https://ezviz/alarm.jpg")
+
+    assert img is not None
+    assert img.content == b"DECRYPTED"
+    decrypt.assert_called_once_with(b"ENCRYPTED", "ABCDEF")
+
+
+def test_live_source_close_before_open_prevents_stream_leak() -> None:
+    from custom_components.ezviz_rtsp.cloud_stream import EzvizStreamError, LiveSource
+
+    fake_stream = MagicMock()
+    source = LiveSource(MagicMock(), "BK1", 1)
+
+    def _open_and_close(*_args, **_kwargs):
+        # Simulate close() racing while open_cloud_stream() is blocking.
+        source.close()
+        return fake_stream
+
+    with (
+        patch(
+            "custom_components.ezviz_rtsp.pyezvizapi.streaming.cloud.bootstrap.open_cloud_stream",
+            side_effect=_open_and_close,
+        ),
+        pytest.raises(EzvizStreamError, match="closed"),
+    ):
+        source.open()
+
+    fake_stream.close.assert_called_once()
+    fake_stream.start.assert_not_called()

@@ -1,25 +1,33 @@
 """EZVIZ concatenated JPEG and vertically stacked multi-lens image handling.
 
-Requires the ``images`` extra. Call CPU-bound decoding from a worker in async apps.
+Only stacked JPEG splitting requires the ``images`` extra and libturbojpeg.
+Call CPU-bound decoding from a worker in async apps.
 """
 
-from collections.abc import Sequence
-from contextlib import ExitStack, closing
-from dataclasses import replace
-from io import BytesIO
-import logging
+from __future__ import annotations
 
-from PIL import Image as PilImage, UnidentifiedImageError
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from functools import cache
+import json
+import logging
+from threading import Lock
+from typing import TYPE_CHECKING
+import warnings
 
 from custom_components.ezviz_rtsp.pyezvizapi._shared.image_crypto import ImageKeyMode
 from custom_components.ezviz_rtsp.pyezvizapi._shared.image_records import (
     ImageRecord,
     decode_image_records as _decode_image_payload,
+    is_clear_image,
     is_image_envelope,
 )
-from custom_components.ezviz_rtsp.pyezvizapi.devices.channels import CameraChannel
+from custom_components.ezviz_rtsp.pyezvizapi.devices.channels import CameraChannel, _local_index
 from custom_components.ezviz_rtsp.pyezvizapi.exceptions import PyEzvizError
 from custom_components.ezviz_rtsp.pyezvizapi.utils import decrypt_image
+
+if TYPE_CHECKING:
+    from turbojpeg import TurboJPEG
 
 _LOGGER = logging.getLogger(__name__)
 JPEG_SOI = b"\xff\xd8"
@@ -84,6 +92,116 @@ def decode_image_records(
     return tuple(result)
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise PyEzvizError("Duplicate alarm layout field")
+    return result
+
+
+def _layout_value(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if len(value) > 65536:
+        raise PyEzvizError("Alarm layout metadata too large")
+    try:
+        return json.loads(value, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        raise PyEzvizError("Invalid alarm layout metadata") from None
+
+
+def _channel_id(value: object) -> int:
+    index = _local_index(value)
+    if index is None:
+        raise PyEzvizError("Missing or invalid alarm image channel")
+    return int(index)
+
+
+def _joint_order(alarm: Mapping[str, object], *, tagged: bool) -> list[int] | None:
+    """Read the order of separate pictures, not columns of a wide JPEG."""
+    ext = alarm.get("ext")
+    if ext is None:
+        return None
+    if not isinstance(ext, Mapping):
+        raise PyEzvizError("Invalid alarm extension")
+    value = ext.get("customerInfo")
+    # The app's AlarmLogInfo getter substitutes "0" for an empty value.
+    if value is None or value in ("", "0"):
+        return None
+    info = _layout_value(value)
+    if not isinstance(info, Mapping):
+        raise PyEzvizError("Invalid alarm customer info")
+    if "image_layout" not in info and "jointChan" not in info:
+        return None
+    # Without a layout, jointChan can confirm record tags but cannot assign them.
+    if "image_layout" in info:
+        if info["image_layout"] != "horizontal":
+            raise PyEzvizError("Unsupported alarm picture layout")
+    elif not tagged:
+        raise PyEzvizError("Missing layout for untagged alarm pictures")
+    order = _layout_value(info.get("jointChan"))
+    if not isinstance(order, list) or not 2 <= len(order) <= _MAX_LENSES:
+        raise PyEzvizError("Invalid alarm picture order")
+    channels = [_channel_id(n) for n in order]
+    if len(set(channels)) != len(channels):
+        raise PyEzvizError("Duplicate channel in alarm layout")
+    return channels
+
+
+def _record_channels(records: Sequence[ImageRecord]) -> list[int | None]:
+    channels: list[int | None] = []
+    for record in records:
+        if not is_clear_image(record.image_data):
+            raise PyEzvizError("Unrecognized alarm image")
+        channel = record.channel_id
+        if channel is None:
+            if record.envelope in ("mutichhikpic", "mutichhiklit", "hiklittlepic"):
+                raise PyEzvizError("Decode alarm images with preserve_zero_channel=True")
+        elif type(channel) is not int or _local_index(channel) is None:
+            raise PyEzvizError("Invalid image record channel")
+        channels.append(channel)
+    return channels
+
+
+def select_alarm_image(
+    records: Sequence[ImageRecord],
+    alarm: Mapping[str, object],
+    *,
+    image_index: int = 0,
+    vertical_layout: Sequence[tuple[int, int]] | None = None,
+) -> bytes:
+    """Select a view from one alarm's original records, never from a lens count.
+
+    Use download_alarm_image_records or decode_image_records with
+    preserve_zero_channel=True. The alarm's explicit channel identifies a sole
+    untagged view. Repeated IDs use zero-based image_index. Only an explicit
+    top-to-bottom sequence of (channel, row count) requests a vertical crop.
+    """
+    channel = _channel_id(alarm.get("channel"))
+    if type(image_index) is not int or image_index < 0:
+        raise PyEzvizError("Invalid alarm image occurrence")
+    ids: Sequence[int | None] = _record_channels(records)
+    tagged = any(i is not None for i in ids)
+    order = _joint_order(alarm, tagged=tagged)
+    if vertical_layout is not None:
+        if tagged or order is not None or len(records) != 1 or image_index:
+            raise PyEzvizError("Conflicting vertical alarm layout")
+        return _vertical_view(records[0].image_data, channel, vertical_layout)
+    if order is not None:
+        if len(order) != len(records) or (tagged and ids != order):
+            raise PyEzvizError("Alarm layout conflicts with image records")
+        ids = order
+    elif not tagged and len(records) == 1:
+        ids = [channel]
+    elif None in ids:
+        raise PyEzvizError("Ambiguous alarm image channels")
+
+    matches = [r for r, i in zip(records, ids, strict=True) if i == channel]
+    if image_index >= len(matches):
+        raise PyEzvizError("Alarm image channel or occurrence is not present")
+    return matches[image_index].image_data
+
+
 def process_image_bytes(
     image_data: bytes,
     password: str | None,
@@ -96,6 +214,7 @@ def process_image_bytes(
 ) -> bytes:
     """Select an image without confusing channel identity with record position.
 
+    Legacy positional API: use select_alarm_image for alarm snapshots.
     Clear images are unpacked too. Existing unindexed raw JPEGs keep positional
     selection and composite cropping; indexed envelopes require the named channel.
     """
@@ -177,28 +296,153 @@ def extract_jpeg_segments(image_data: bytes) -> list[bytes]:
     return segments
 
 
-def split_composite_image(image_data: bytes, parts: int) -> list[bytes]:
-    """Split a single JPEG containing multiple stacked views."""
-    if parts <= 1:
-        return [image_data]
+# Four stacked 4K frames fit. Bound both the decoded buffer and the number
+# of native transforms before allocating anything based on a JPEG header.
+_MAX_COMPOSITE_PIXELS = 32 * 1024**2
+_MAX_LENSES = 64
+_DECODE_LOCK = Lock()
 
-    with ExitStack() as stack:
+
+@cache
+def _jpeg_codec() -> TurboJPEG:
+    """Load only for pixel processing; PyTurboJPEG creates a handle per operation."""
+    try:
+        from turbojpeg import TurboJPEG  # noqa: PLC0415
+    except ImportError as err:
+        raise PyEzvizError("JPEG splitting requires pyezvizapi[images] (PyTurboJPEG)") from err
+    try:
+        return TurboJPEG()
+    except (AttributeError, OSError, RuntimeError) as err:
+        raise PyEzvizError("JPEG splitting requires the native libturbojpeg library") from err
+
+
+def _lossless_crops(
+    codec: TurboJPEG, data: bytes, width: int, bounds: list[tuple[int, int]]
+) -> list[bytes] | None:
+    """Try one exact multi-crop, stripping any thumbnail of the other lenses."""
+    regions = [(0, top, width, bottom - top) for top, bottom in bounds]
+    try:
+        crops = codec.crop_multiple(data, regions, copynone=True)
+    except OSError:
+        # Unsupported transforms and bad inputs can both fail here. Retry
+        # through the strict pixel decoder rather than returning a full view.
+        return None
+    try:
+        sizes = [codec.decode_header(crop)[:2] for crop in crops]
+    except (OSError, UserWarning) as err:
+        raise PyEzvizError("Invalid JPEG crop") from err
+    if sizes != [region[2:] for region in regions]:
+        raise PyEzvizError("Unexpected JPEG crop dimensions")
+    return crops
+
+
+def _vertical_view(data: bytes, channel: int, layout: Sequence[tuple[int, int]]) -> bytes:
+    if not isinstance(layout, Sequence) or not 2 <= len(layout) <= _MAX_LENSES:
+        raise PyEzvizError("Invalid vertical lens count")
+    channels: list[int] = []
+    heights: list[int] = []
+    for pair in layout:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise PyEzvizError("Expected (channel, rows) for each vertical view")
+        channels.append(_channel_id(pair[0]))
+        heights.append(pair[1])
+    if channel not in channels or len(set(channels)) != len(channels):
+        raise PyEzvizError("Missing or duplicate vertical channel")
+    views = split_composite_image(data, len(layout), row_heights=heights)
+    return views[channels.index(channel)]
+
+
+def _row_bounds(
+    width: int, height: int, parts: int, rows: Sequence[int] | None
+) -> list[tuple[int, int]]:
+    if width <= 0 or height <= 0:
+        raise OSError("Invalid JPEG dimensions")
+    if width * height > _MAX_COMPOSITE_PIXELS:
+        raise PyEzvizError("Composite JPEG exceeds the pixel limit")
+    if height < parts:
+        raise PyEzvizError("Composite JPEG has fewer rows than lenses")
+    if rows is None:
+        step = height // parts
+        return [(i * step, (i + 1) * step if i < parts - 1 else height) for i in range(parts)]
+    if (
+        not isinstance(rows, Sequence)
+        or isinstance(rows, (bytes, bytearray, str))
+        or len(rows) != parts
+    ):
+        raise PyEzvizError("Expected one row count per lens")
+    rows = tuple(rows)
+    if any(type(n) is not int or n <= 0 for n in rows) or sum(rows) != height:
+        raise PyEzvizError("Lens row counts must be positive and cover the entire JPEG")
+    start = 0
+    bounds = []
+    for size in rows:
+        bounds.append((start, start + size))
+        start += size
+    return bounds
+
+
+def split_composite_image(
+    image_data: bytes, parts: int, *, row_heights: Sequence[int] | None = None
+) -> list[bytes]:
+    """Split a known stack. Explicit row heights require a complete, valid split."""
+    if row_heights is not None and (
+        type(parts) is not int or parts < 2 or not image_data.startswith(JPEG_SOI)
+    ):
+        raise PyEzvizError("Explicit lens rows require a stacked JPEG")
+    if parts <= 1 or not image_data.startswith(JPEG_SOI):
+        return [image_data]
+    if parts > _MAX_LENSES:
+        raise PyEzvizError("Too many lenses for a composite JPEG")
+
+    codec = _jpeg_codec()
+    import turbojpeg as tj  # noqa: PLC0415
+
+    # PyTurboJPEG can warn and return partially decoded data. Turn only its
+    # warnings into errors and serialize the temporary filter on Python versions
+    # where catch_warnings is process-wide.
+    with _DECODE_LOCK, warnings.catch_warnings():
+        warnings.filterwarnings("error", category=UserWarning, module=r"^turbojpeg$")
         try:
-            img = stack.enter_context(closing(PilImage.open(BytesIO(image_data))))
-            img.load()
-        except (UnidentifiedImageError, OSError) as err:
+            width, height, sampling, color = codec.decode_header(image_data)
+            bounds = _row_bounds(width, height, parts, row_heights)
+            # crop() silently rounds the origin. Batch only exact starts; the
+            # final view may end on a partial block at the bottom of the source.
+            if 0 <= sampling < len(tj.tjMCUHeight) and all(
+                top % tj.tjMCUHeight[sampling] == 0 for top, _ in bounds
+            ):
+                crops = _lossless_crops(codec, image_data, width, bounds)
+                if crops is not None:
+                    return crops
+
+            # In particular, 1080 is not a multiple of 16 for a 4:2:0 JPEG.
+            pixel_format, subsample = tj.TJPF_BGR, tj.TJSAMP_420
+            if color == tj.TJCS_GRAY:
+                pixel_format, subsample = tj.TJPF_GRAY, tj.TJSAMP_GRAY
+            elif color in (tj.TJCS_CMYK, tj.TJCS_YCCK):
+                pixel_format, subsample = tj.TJPF_CMYK, tj.TJSAMP_444
+            frame = codec.decode(
+                image_data,
+                pixel_format=pixel_format,
+                flags=tj.TJFLAG_ACCURATEDCT | tj.TJFLAG_LIMITSCANS,
+            )
+        except (OSError, UserWarning) as err:
+            if row_heights is not None:
+                raise PyEzvizError("Cannot decode the requested JPEG layout") from err
             _LOGGER.debug("Unable to decode composite multi-lens snapshot: %s", err)
             return [image_data]
 
-        width, height = img.size
-        slice_height = max(1, height // parts)
-        segments: list[bytes] = []
-
-        for idx in range(parts):
-            top = idx * slice_height
-            bottom = height if idx == parts - 1 else (idx + 1) * slice_height
-            with closing(img.crop((0, top, width, bottom))) as cropped, BytesIO() as buf:
-                cropped.save(buf, format="JPEG", quality=90)
-                segments.append(buf.getvalue())
-
-        return segments or [image_data]
+    # Each slice is a view into the same buffer. Encoding errors must propagate,
+    # never return a partial list or silently substitute another lens.
+    segments: list[bytes] = []
+    for top, bottom in bounds:
+        piece = codec.encode(
+            frame[top:bottom],
+            quality=90,
+            pixel_format=pixel_format,
+            jpeg_subsample=subsample,
+            flags=tj.TJFLAG_ACCURATEDCT,
+        )
+        if not isinstance(piece, bytes) or not piece:
+            raise PyEzvizError("Invalid JPEG encoder result")
+        segments.append(piece)
+    return segments

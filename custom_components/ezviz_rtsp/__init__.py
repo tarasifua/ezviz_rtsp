@@ -216,7 +216,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
                 raise ConfigEntryNotReady from error
 
         coordinator = EzvizDataUpdateCoordinator(
-            hass, entry, api=ezviz_client, api_timeout=entry.options[CONF_TIMEOUT]
+            hass,
+            entry,
+            api=ezviz_client,
+            api_timeout=entry.options.get(CONF_TIMEOUT, DEFAULT_TIMEOUT),
         )
         coordinator.token_store = token_store
 
@@ -252,7 +255,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
             if item.data.get(CONF_TYPE) == ATTR_TYPE_CLOUD:
                 _LOGGER.debug("Reload Ezviz main account with camera entry")
                 await hass.config_entries.async_reload(item.entry_id)
-                return True
+        return True
 
     await hass.config_entries.async_forward_entry_setups(
         entry, PLATFORMS_BY_TYPE[sensor_type]

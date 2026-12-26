@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.deadline import request_deadline
 from custom_components.ezviz_rtsp.pyezvizapi.cloud.endpoints import API_ENDPOINT_STREAMING_VTM, API_ENDPOINT_VTDU_TOKEN_V2
+from custom_components.ezviz_rtsp.pyezvizapi.cloud.region import vendor_api_host
 from custom_components.ezviz_rtsp.pyezvizapi.constants import MAX_RETRIES
 from custom_components.ezviz_rtsp.pyezvizapi.exceptions import (
     EzvizIncompleteMediaError,
@@ -2055,6 +2056,10 @@ def _derive_auth_addr(token: Any) -> str:
     """Derive the auth service host when system info returns a null authAddr."""
 
     api_url = str(token.get("api_url", "") if isinstance(token, dict) else "").strip()
+    # Both the Russian login host and the regional API use the same VTDU service.
+    if vendor_api_host(api_url) in {"api.ezvizru.com", "apirus.ezvizru.com"}:
+        return "https://rusauth.ezvizru.com"
+
     parsed = urlparse(api_url if "://" in api_url else f"https://{api_url}")
     host = parsed.hostname or ""
     prefix = "apii"

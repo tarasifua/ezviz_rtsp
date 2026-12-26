@@ -51,6 +51,7 @@ class LiveSource:
         self._channel = channel
         self._timeout = timeout
         self._stream: Any | None = None
+        self._closed = False
         self._lock = threading.Lock()
 
     @property
@@ -63,6 +64,9 @@ class LiveSource:
         from .pyezvizapi.exceptions import PyEzvizError
         from .pyezvizapi.streaming.cloud.bootstrap import open_cloud_stream
 
+        with self._lock:
+            if self._closed:
+                raise EzvizStreamError("The live stream was closed")
         try:
             stream = open_cloud_stream(
                 self._client, self._serial, channel=self._channel, timeout=self._timeout
@@ -71,6 +75,11 @@ class LiveSource:
             raise EzvizStreamError(f"Live stream failed: {err}") from err
         except OSError as err:
             raise EzvizStreamError(f"Live stream failed: {err}") from err
+        with self._lock:
+            if self._closed:
+                with contextlib.suppress(Exception):
+                    stream.close()
+                raise EzvizStreamError("The live stream was closed")
         try:
             stream.start()
         except (PyEzvizError, OSError) as err:
@@ -80,6 +89,10 @@ class LiveSource:
                 stream.close()
             raise EzvizStreamError(f"Live stream failed: {err}") from err
         with self._lock:
+            if self._closed:
+                with contextlib.suppress(Exception):
+                    stream.close()
+                raise EzvizStreamError("The live stream was closed")
             self._stream = stream
 
     def packets(self) -> Any:
@@ -93,6 +106,7 @@ class LiveSource:
     def close(self) -> None:
         """Close the socket; a reader blocked in recv wakes up with an error."""
         with self._lock:
+            self._closed = True
             stream, self._stream = self._stream, None
         if stream is not None:
             with contextlib.suppress(OSError):
@@ -149,6 +163,10 @@ async def async_iter_payloads(hass: Any, source: LiveSource) -> AsyncIterator[by
     finally:
         stop.set()
         source.close()
+        # Drain queued items so a worker thread blocked in queue.put wakes up immediately.
+        while not queue.empty():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
 
 
 class PackSplitter:
@@ -274,6 +292,7 @@ class RtpToPs:
 
     def _load(self) -> None:
         from .pyezvizapi.exceptions import PyEzvizError
+        from .pyezvizapi.streaming.cloud.protocol import decrypt_hikvision_ps_video
         from .pyezvizapi.streaming.media.rtp import (
             DEFAULT_AAC_PAYLOAD_TYPES,
             DEFAULT_VIDEO_PAYLOAD_TYPES,
@@ -287,6 +306,7 @@ class RtpToPs:
         from .pyezvizapi.streaming.media.rtp_timing import NativeRtpPsMuxer
 
         self._errors = PyEzvizError
+        self._decrypt_ps = decrypt_hikvision_ps_video
         self._parse = parse_rtp_packet
         self._protocol = None
         self._route = RtpRouteProfile()
@@ -298,6 +318,7 @@ class RtpToPs:
         self._codec_types = rtp_codec_payload_types
         self._video_types = DEFAULT_VIDEO_PAYLOAD_TYPES
         self._aac_types = DEFAULT_AAC_PAYLOAD_TYPES
+        self._types_cache: dict[tuple[str, int], frozenset[int]] = {}
         self._loaded = True
 
     def _video(self, packet: Any) -> list[tuple[bytes, bool]]:
@@ -347,12 +368,18 @@ class RtpToPs:
         # The descriptor route wins for its own payload types, but a camera may
         # announce a type it never sends (the CP3 Pro announces 15 for PT 96).
         # Keep the well-known types so those packets still reach the consumer.
-        return (
+        descriptors = self._route.descriptors
+        cache_key = (codec, len(descriptors))
+        if (cached := self._types_cache.get(cache_key)) is not None:
+            return cached
+        types = (
             self._codec_types(
-                self._route.descriptors, codec, fallback_payload_types=fallback
+                descriptors, codec, fallback_payload_types=fallback
             )
             | fallback
         )
+        self._types_cache[cache_key] = types
+        return types
 
     def _video_codec(self, packet: Any) -> str:
         try:
@@ -372,11 +399,9 @@ class RtpToPs:
         stays clear. pyezvizapi wants the NAL as a PES payload, so it is wrapped
         and unwrapped around the call.
         """
-        from .pyezvizapi.streaming.cloud.protocol import decrypt_hikvision_ps_video
-
         header_size = 1 if self.codec == "h264" else 2
         pes = b"\x00\x00\x01\xe0\x00\x00\x80\x00\x00" + _ANNEX_B + nal
-        clear = decrypt_hikvision_ps_video(pes, self._code, nalu_header_size=header_size)
+        clear = self._decrypt_ps(pes, self._code, nalu_header_size=header_size)
         return clear[9:][len(_ANNEX_B) :]
 
     def _single_header(self, nal: bytes) -> bytes:

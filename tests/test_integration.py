@@ -126,7 +126,6 @@ async def _start(hass, entry: MockConfigEntry, client_cls=_FakeClient) -> None:
                 ]
             },
         ),
-        patch("custom_components.ezviz_rtsp.camera.get_ffmpeg_manager"),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
@@ -143,7 +142,7 @@ async def test_battery_camera_sets_up_and_offers_a_cloud_stream(hass) -> None:
     entry = await _setup(hass)
 
     # The camera entity exists and advertises streaming.
-    camera_ids = [s for s in hass.states.async_entity_ids("camera")]
+    camera_ids = list(hass.states.async_entity_ids("camera"))
     assert camera_ids, "no camera entity was created"
     state = hass.states.get(camera_ids[0])
     assert state is not None

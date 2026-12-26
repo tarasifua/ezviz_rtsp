@@ -28,6 +28,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import tempfile
 import time
 import zlib
@@ -252,7 +253,10 @@ def _index_clip(store: RecordingStore, key: tuple[str, str, str, str], path: Pat
     The clip index and the calendar's green dots must stay in step, so both are
     changed here and in ``_drop_clip`` only.
     """
+    already = key in store.clips
     store.clips[key] = path
+    if already:
+        return
     day = parse_stamp(key[1]).astimezone(store.tz).date()
     month = store.local_days.setdefault((key[0], day.year, day.month), {})
     month[day] = month.get(day, 0) + 1
@@ -404,7 +408,7 @@ def _mp4_seconds(path: Path) -> float | None:
     """
     try:
         with path.open("rb") as file:
-            end = path.stat().st_size
+            end = os.fstat(file.fileno()).st_size
             pos = 0
             while pos + 8 <= end:
                 file.seek(pos)
@@ -570,13 +574,12 @@ async def _persisted_day_list(
     rows = (lists.get(serial) or {}).get(day.isoformat())
     if not isinstance(rows, list):
         return None
-    recordings: list[tuple[datetime, datetime]] = []
     try:
-        for row in rows:
-            recordings.append((parse_stamp(str(row[0])), parse_stamp(str(row[1]))))
+        return [
+            (parse_stamp(str(row[0])), parse_stamp(str(row[1]))) for row in rows
+        ]
     except (KeyError, IndexError, RecordingError, TypeError):
         return None
-    return recordings
 
 
 async def _short_cache(hass: HomeAssistant) -> tuple[dict[str, Any], Store]:
@@ -734,6 +737,8 @@ def _prune(root: Path, keep_by_serial: dict[str, int]) -> list[str]:
     A clip whose camera is not in any loaded account is left alone: its
     retention is unknown, and a guess could delete clips the user wants.
     """
+    if not any(days > 0 for days in keep_by_serial.values()):
+        return []
     now = time.time()
     removed: list[str] = []
     for path in root.rglob("*.mp4"):
@@ -810,6 +815,8 @@ async def async_close_store(hass: HomeAssistant) -> None:
     """Forget the in-memory lists and stop the sweep; the clips stay in the media folder."""
     hass.data.pop(DATA_RECORDINGS, None)
     hass.data.pop(DATA_RECORDINGS_LOCK, None)
+    hass.data.pop(DATA_DAYS, None)
+    hass.data.pop(DATA_DAYS_STORE, None)
     hass.data.pop(DATA_SHORT, None)
     hass.data.pop(DATA_SHORT_STORE, None)
     hass.data.pop(DATA_SEEN, None)
@@ -1936,7 +1943,7 @@ async def _async_run_ffmpeg(
 
 
 async def _async_to_mp4(ffmpeg_bin: str, ps: bytes, fmt: str, target: Path) -> None:
-    source_codec = _ps_video_codec(ps)
+    source_codec = await asyncio.to_thread(_ps_video_codec, ps)
     include_audio = True
     transcoded = False
     args = ffmpeg_args(fmt, source_codec=source_codec, audio=True)
@@ -2120,12 +2127,18 @@ async def async_get_temp_clip(
     _validate_clip(begin, end, fmt)
     store = await async_get_store(hass)
     key = (camera.serial, utc_stamp(begin), utc_stamp(end), fmt)
+    if (pending := store.pending.get(key)) is not None:
+        return await asyncio.shield(pending), True
+    if (pending := store.temp_pending.get(key)) is not None:
+        return await asyncio.shield(pending), False
     if (path := await _lookup_clip(hass, store, key)) is not None:
         return path, True
     root = await hass.async_add_executor_job(_prepare_temp_root, temp_root(hass))
     if (path := await hass.async_add_executor_job(_saved_temp, root, key)) is not None:
         store.temp[key] = path
         return path, False
+    if (pending := store.pending.get(key)) is not None:
+        return await asyncio.shield(pending), True
     if (pending := store.temp_pending.get(key)) is not None:
         return await asyncio.shield(pending), False
     future: asyncio.Future[Path] = asyncio.get_running_loop().create_future()
@@ -2322,7 +2335,7 @@ class RecordingClipView(HomeAssistantView):
         store = await async_get_store(hass)
         key = (serial, begin, end, fmt)
         path = store.clips.get(key) or store.temp.get(key)
-        if path is None or not path.is_file():
+        if path is None or not await hass.async_add_executor_job(path.is_file):
             raise web.HTTPNotFound
         return web.FileResponse(
             path, headers={"Content-Type": "video/mp4", "Cache-Control": "private, max-age=3600"}

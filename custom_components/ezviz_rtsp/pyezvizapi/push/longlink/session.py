@@ -12,9 +12,10 @@ from typing import Any
 import paho.mqtt.client as mqtt
 from paho.mqtt.enums import CallbackAPIVersion
 
-from custom_components.ezviz_rtsp.pyezvizapi.exceptions import EzvizPushFatalError
+from custom_components.ezviz_rtsp.pyezvizapi.exceptions import EzvizPushFatalError, EzvizTokenPersistenceError
+from custom_components.ezviz_rtsp.pyezvizapi.push._structure import DeliveryCounters, trace_envelope, trace_mobile
 from custom_components.ezviz_rtsp.pyezvizapi.push.longlink import codec as wire
-from custom_components.ezviz_rtsp.pyezvizapi.push.longlink.auth import PushCredentials, authenticate
+from custom_components.ezviz_rtsp.pyezvizapi.push.longlink.auth import LongLinkSessionRejected, PushCredentials, authenticate
 from custom_components.ezviz_rtsp.pyezvizapi.push.longlink.transport import LbsConnection
 from custom_components.ezviz_rtsp.pyezvizapi.push.paho import set_keepalive
 
@@ -34,15 +35,17 @@ class Channel99Session:
 
     def __init__(
         self,
-        endpoint: tuple[str, int],
+        endpoint: tuple[str, int] | None,
         serial: bytes,
         credentials_input: Callable[[], str],
         state: dict[str, Any],
         save: Callable[[dict[str, Any]], None],
         on_message: Callable[[bytes], None],
         *,
-        prepare: Callable[[], None] | None = None,
+        prepare: Callable[[], tuple[str, int] | None] | None = None,
+        closed: Event | None = None,
         is_current: Callable[[], bool] | None = None,
+        recover_auth: Callable[[Callable[[], bool]], tuple[str, int] | None] | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.serial = serial
@@ -50,10 +53,13 @@ class Channel99Session:
         self.state = state
         self.save = save
         self.on_message = on_message
+        self.delivery = DeliveryCounters()
         self.prepare = prepare
+        self.recover_auth = recover_auth
         self.is_current = is_current or (lambda: True)
         self._lock = Lock()
-        self._closed = Event()
+        # Share cancellation with the owner's HTTP registration wait.
+        self._closed = closed if closed is not None else Event()
         self.ready = Event()
         self.last_connect_reason: int | None = None
         self.last_subscribe_reasons: list[int] | None = None
@@ -91,38 +97,51 @@ class Channel99Session:
             client.disconnect()
 
     def run(self, stopped: Event) -> None:
-        if stopped.is_set() or self._closed.is_set() or not self.is_current():
+        def cancelled() -> bool:
+            return stopped.is_set() or self._closed.is_set()
+
+        if cancelled() or not self.is_current():
             return
-        if self.prepare is not None:
+        try:
+            endpoint = self.prepare() if self.prepare is not None else self.endpoint
+            if endpoint is None:
+                return
             try:
-                self.prepare()
-            except EzvizPushFatalError:
-                if not self.is_current():
+                credentials = self._negotiate(endpoint, cancelled)
+            except LongLinkSessionRejected:
+                if self.recover_auth is None or cancelled():
+                    raise
+                endpoint = self.recover_auth(cancelled)
+                if endpoint is None:
                     return
-                raise
-        if stopped.is_set() or self._closed.is_set() or not self.is_current():
-            return
-        with LbsConnection(socket.create_connection(self.endpoint, timeout=10)) as lbs:
+                # The rejected socket is closed; a second rejection is fatal.
+                credentials = self._negotiate(endpoint, cancelled)
+        except EzvizTokenPersistenceError:
+            raise
+        except EzvizPushFatalError:
+            if cancelled() or not self.is_current():
+                return
+            raise
+        if credentials is not None:
+            self._run_mqtt(credentials, stopped)
+
+    def _negotiate(
+        self, endpoint: tuple[str, int], cancelled: Callable[[], bool]
+    ) -> PushCredentials | None:
+        if cancelled() or not self.is_current():
+            return None
+        with LbsConnection(socket.create_connection(endpoint, timeout=10)) as lbs:
             with self._lock:
                 self._lbs = lbs
             try:
-                if stopped.is_set() or self._closed.is_set() or not self.is_current():
-                    return
-                try:
-                    credentials = authenticate(
-                        lbs, self.serial, self.credentials_input(), self.state, self.save
-                    )
-                except EzvizPushFatalError:
-                    # A polling refresh can supersede the credential while the
-                    # remote peer is answering. Retry with a fresh factory rather
-                    # than publishing the stale rejection as a permanent failure.
-                    if not self.is_current():
-                        return
-                    raise
+                if cancelled() or not self.is_current():
+                    return None
+                return authenticate(
+                    lbs, self.serial, self.credentials_input(), self.state, self.save
+                )
             finally:
                 with self._lock:
                     self._lbs = None
-        self._run_mqtt(credentials, stopped)
 
     def _run_mqtt(self, credentials: PushCredentials, stopped: Event) -> None:
         """Run one broker attempt, surfacing permanent refusals to the worker."""
@@ -258,8 +277,7 @@ class Channel99Session:
                 self.ready.set()
 
         def received(c: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
-            if not self._closed.is_set() and self.is_current():
-                self._receive(c, msg, credentials.session_key)
+            self._receive(c, msg, credentials.session_key)
 
         def disconnected(
             c: mqtt.Client, userdata: Any, flags: Any, reason: Any, properties: Any
@@ -274,30 +292,64 @@ class Channel99Session:
         return client
 
     def _receive(self, client: mqtt.Client, message: mqtt.MQTTMessage, key: bytes) -> None:
+        # Count Paho deliveries before any SDK filtering or envelope validation.
+        self.delivery.increment("received")
+        if self._closed.is_set() or not self.is_current():
+            self.delivery.increment("inactive")
+            return
         if len(message.payload) > 65536:
+            self.delivery.increment("oversized")
             return
         # Paho accepts mutable payloads too; snapshot only after the size guard.
         payload = bytes(message.payload)
-        event = wire.decode_event_envelope(message.topic, payload, key, self.serial)
+        try:
+            event = wire.decode_event_envelope(message.topic, payload, key, self.serial)
+        except (ValueError, RecursionError):
+            self.delivery.increment("invalid_envelope")
+            raise
         domain, command = event["domain"], event["command"]
+        trace_envelope(domain, command, len(event["body"]))
         if domain == 1000 and command == 1:
-            interval = wire.control_keepalive(event["body"])
+            self.delivery.increment("control")
+            try:
+                interval = wire.control_keepalive(event["body"])
+            except (ValueError, RecursionError):
+                self.delivery.increment("invalid_control")
+                raise
             if interval is not None:
                 # Paho has no public API for a server-negotiated keepalive.
                 set_keepalive(client, interval)
         elif domain == 9000 and command == 1:
-            body = event["body"].rstrip(b"\0")
-            if not isinstance(json.loads(body), dict):
-                raise ValueError("Push event must be a JSON object")
-            # The channel-99 broker closes the connection when a direct JSON
-            # notification is answered on /9000/2. The native mobile handler's
-            # queued XML response is not evidence that this login may publish it.
-            # Leave MQTT-level acknowledgements to Paho; deliver without a reply.
-            self.on_message(body)
+            self.delivery.increment("direct")
+            self._receive_direct(event["body"])
         elif domain == 9000 and 0x6000 <= command <= 0x6FFF:
             # These native mobile messages have not yet been observed live.
-            wire.decode_mobile_body(event["body"])
+            self.delivery.increment("binary")
+            try:
+                mobile = wire.decode_mobile_body(event["body"])
+            except ValueError:
+                self.delivery.increment("invalid_binary")
+                raise
+            trace_mobile(mobile)
             topic, payload = wire.encode_application_ack(
                 key, domain, command + 1, event["sequence"]
             )
             client.publish(topic, payload, qos=0)
+        else:
+            self.delivery.increment("unhandled")
+
+    def _receive_direct(self, body: bytes) -> None:
+        """Discard malformed direct bodies without restarting the transport."""
+        body = body.rstrip(b"\0")
+        try:
+            valid = isinstance(json.loads(body), dict)
+        except (ValueError, RecursionError):
+            valid = False
+        if not valid:
+            self.delivery.increment("invalid_body")
+            return
+        # The channel-99 broker closes the connection when a direct JSON
+        # notification is answered on /9000/2. The native mobile handler's
+        # queued XML response is not evidence that this login may publish it.
+        # Leave MQTT-level acknowledgements to Paho; deliver without a reply.
+        self.on_message(body)

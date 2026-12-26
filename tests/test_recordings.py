@@ -2408,3 +2408,16 @@ async def test_real_ffmpeg_encrypted_adts_audio_decrypted_and_fallback_without_k
     without_audio = tmp_path / "without_audio.mp4"
     await rec_module._async_to_mp4(ffmpeg_bin, enc_ps, "hevc", without_audio)
     assert without_audio.is_file() and without_audio.stat().st_size > 0
+
+
+def test_index_clip_is_idempotent_for_calendar_day_counts(tmp_path) -> None:
+    store = rec_module.RecordingStore(tmp_path, ZoneInfo("UTC"))
+    key = ("BK1", "20261110T083702Z", "20261110T083710Z", "h264")
+    path = tmp_path / "clip.mp4"
+
+    rec_module._index_clip(store, key, path)
+    rec_module._index_clip(store, key, path)
+    assert store.local_days[("BK1", 2026, 11)][date(2026, 11, 10)] == 1
+
+    rec_module._drop_clip(store, key)
+    assert ("BK1", 2026, 11) not in store.local_days

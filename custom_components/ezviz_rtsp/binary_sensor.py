@@ -67,6 +67,6 @@ class EzvizBinarySensor(EzvizEntity, BinarySensorEntity):
 
     @property
     @override
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return the state of the sensor."""
         return self.data.get(self._sensor_name)

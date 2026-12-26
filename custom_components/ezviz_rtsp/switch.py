@@ -112,10 +112,10 @@ async def async_setup_entry(
     async_add_entities(
         EzvizSwitch(coordinator, camera, switch_number)
         for camera in coordinator.data
-        for switch_number in coordinator.data[camera]["switches"]
+        for switch_number in (coordinator.data[camera].get("switches") or ())
         if switch_number in SWITCH_TYPES
         if SWITCH_TYPES[switch_number].supported_ext
-        in coordinator.data[camera]["supportExt"]
+        in (coordinator.data[camera].get("supportExt") or {})
         or SWITCH_TYPES[switch_number].supported_ext is None
     )
 

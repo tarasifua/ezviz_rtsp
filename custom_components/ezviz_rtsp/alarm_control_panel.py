@@ -54,7 +54,7 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
 
     device_info = DeviceInfo(
-        identifiers={(DOMAIN, entry.unique_id)},  # type: ignore[arg-type]
+        identifiers={(DOMAIN, entry.unique_id or entry.entry_id)},
         name="EZVIZ Alarm",
         model="EZVIZ Alarm",
         manufacturer=MANUFACTURER,
@@ -134,7 +134,6 @@ class EzvizAlarm(AlarmControlPanelEntity):
 
     def update(self) -> None:
         """Fetch data from EZVIZ."""
-        ezviz_alarm_state_number = "0"
         try:
             ezviz_alarm_state_number = (
                 self.coordinator.ezviz_client.get_group_defence_mode()
@@ -142,9 +141,14 @@ class EzvizAlarm(AlarmControlPanelEntity):
             _LOGGER.debug(
                 "Updating EZVIZ alarm with response %s", ezviz_alarm_state_number
             )
-            self._attr_alarm_state = self.entity_description.ezviz_alarm_states[
-                int(ezviz_alarm_state_number)
-            ]
+            try:
+                state_index = int(ezviz_alarm_state_number)
+            except (TypeError, ValueError):
+                state_index = -1
+            states = self.entity_description.ezviz_alarm_states
+            self._attr_alarm_state = (
+                states[state_index] if 0 <= state_index < len(states) else None
+            )
 
         except PyEzvizError as error:
             raise HomeAssistantError(

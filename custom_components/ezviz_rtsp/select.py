@@ -36,11 +36,18 @@ class EzvizSelectEntityDescription(SelectEntityDescription):
 def alarm_sound_mode_current_option(ezvizSelect: EzvizSelect) -> str | None:
     """Return the selected entity option to represent the entity state."""
     sound_mode = ezvizSelect.data.get(ezvizSelect.entity_description.key)
-    if sound_mode is None:
+    if sound_mode is None or isinstance(sound_mode, bool):
         return None
-    sound_mode_value = getattr(SoundMode, sound_mode).value
-    if sound_mode_value in [0, 1, 2]:
-        return ezvizSelect.options[sound_mode_value]
+    try:
+        enum_value = (
+            SoundMode(sound_mode)
+            if isinstance(sound_mode, int)
+            else SoundMode[sound_mode]
+        )
+    except KeyError, TypeError, ValueError:
+        return None
+    if 0 <= enum_value.value < len(ezvizSelect.options):
+        return ezvizSelect.options[enum_value.value]
 
     return None
 
@@ -107,8 +114,6 @@ BATTERY_WORK_MODE_SELECT_TYPE = EzvizSelectEntityDescription(
     select_option=battery_work_mode_select_option,
 )
 
-SELECT_TYPES = [ALARM_SOUND_MODE_SELECT_TYPE, BATTERY_WORK_MODE_SELECT_TYPE]
-
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -121,7 +126,7 @@ async def async_setup_entry(
     entities = [
         EzvizSelect(coordinator, camera, ALARM_SOUND_MODE_SELECT_TYPE)
         for camera in coordinator.data
-        for switch in coordinator.data[camera]["switches"]
+        for switch in (coordinator.data[camera].get("switches") or ())
         if switch == ALARM_SOUND_MODE_SELECT_TYPE.supported_switch
     ]
 

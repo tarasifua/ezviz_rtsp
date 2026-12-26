@@ -579,17 +579,20 @@ in under a second:
   on **every** press — even two rings in a row — without triggering the
   **Motion** binary sensor.
 - **Alarm event entity (`event.<camera>_alarm`)** — added for every camera.
-  Fires on push alerts with `event_type` set to `alarm`, `ring`, or
-  `lock_unlocked` (attributes carry `code`, `name`, `time`, `image`, `channel`,
-  and `event_id`). On doorbells and peepholes, `event.<camera>_alarm` also fires
-  with `event_type: ring`, so an automation watching only for motion should
-  filter on `event_type: alarm`.
-- **Immediate sensor & image updates** — `last_alarm_type_code`,
+  Fires on push alerts with `event_type` set to `alarm`, `ring`,
+  `lock_unlocked`, or `leave_message` (attributes carry `code`, `name`, `time`,
+  `image`, `channel`, `event_id`, and `leave_length` / `calling_type` /
+  `calling_status` when present). On doorbells and peepholes,
+  `event.<camera>_alarm` also fires with `event_type: ring`, so an automation
+  watching only for motion should filter on `event_type: alarm`.
+- **Immediate sensor, switch & image updates** — `last_alarm_type_code`,
   `last_alarm_type_name`, `last_alarm_time`, `last_alarm_pic` (and the **Last
-  motion image** entity), and `Motion_Trigger` (for non-ring alerts) update as
-  soon as a push arrives.
-- **Home Assistant bus event (`ezviz_rtsp_push_event`)** — every push message
-  also fires `ezviz_rtsp_push_event` on the HA event bus with the full decoded
+  motion image** entity), `Motion_Trigger` (for non-ring alerts), camera
+  switches (such as status light, privacy, sleep, IR, floodlight), and camera
+  defence (`alarm_notify`) update as soon as a push arrives.
+- **Home Assistant bus event (`ezviz_rtsp_push_event`)** — alarm, call, leave
+  message, device/system push notifications, and v3 smart-lock status reports
+  also fire `ezviz_rtsp_push_event` on the HA event bus with the decoded
   payload and the resolved HA `device_id`.
 
 > **Upgrading from 2.2.x:** Instant push requires signing in once with EZVIZ's

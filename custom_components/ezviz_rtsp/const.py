@@ -12,7 +12,6 @@ CONF_SESSION_ID = "session_id"
 CONF_RFSESSION_ID = "rf_session_id"
 CONF_TOKEN = "token"  # transient hand-off from config/reauth flow to TokenStore
 CONF_FEATURE_CODE = "feature_code"
-CONF_EZVIZ_ACCOUNT = "ezviz_account"
 CONF_MFA = "mfa_code"  # only kept long enough to finish a login
 
 # Cloud streaming (cameras with no local RTSP: battery cameras and peepholes)
@@ -43,13 +42,6 @@ HLS_FILENAME = "hls.min.js"
 HLS_URL = f"/{DOMAIN}/{HLS_FILENAME}"
 
 # Services data
-DIR_UP = "up"
-DIR_DOWN = "down"
-DIR_LEFT = "left"
-DIR_RIGHT = "right"
-ATTR_ENABLE = "enable"
-ATTR_DIRECTION = "direction"
-ATTR_SPEED = "speed"
 ATTR_LEVEL = "level"
 ATTR_TYPE = "type_value"
 ATTR_MIN_INTERVAL = "min_interval"

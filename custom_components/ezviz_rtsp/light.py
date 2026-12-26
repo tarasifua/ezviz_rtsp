@@ -13,7 +13,7 @@ from homeassistant.util.percentage import (
 
 from .coordinator import EzvizConfigEntry, EzvizDataUpdateCoordinator
 from .entity import EzvizEntity
-from .pyezvizapi.constants import DeviceCatagories, DeviceSwitchType, SupportExt
+from .pyezvizapi.constants import DeviceSwitchType, SupportExt
 from .pyezvizapi.exceptions import HTTPError, PyEzvizError
 
 PARALLEL_UPDATES = 1
@@ -31,7 +31,7 @@ async def async_setup_entry(
     async_add_entities(
         EzvizLight(coordinator, camera)
         for camera in coordinator.data
-        for capability, value in coordinator.data[camera]["supportExt"].items()
+        for capability, value in (coordinator.data[camera].get("supportExt") or {}).items()
         if capability == str(SupportExt.SupportAlarmLight.value)
         if value == "1"
     )
@@ -51,10 +51,6 @@ class EzvizLight(EzvizEntity, LightEntity):
     ) -> None:
         """Initialize the light."""
         super().__init__(coordinator, serial)
-        self.battery_cam_type = bool(
-            self.data.get("device_category")
-            == DeviceCatagories.BATTERY_CAMERA_DEVICE_CATEGORY.value
-        )
         self._attr_unique_id = f"{serial}_Light"
         self._attr_is_on = self.data.get("switches", {}).get(
             DeviceSwitchType.ALARM_LIGHT.value

@@ -257,7 +257,7 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
 
             else:
                 return self.async_create_entry(
-                    title=user_input[CONF_USERNAME],
+                    title=login_input[CONF_USERNAME],
                     data=auth_data,
                     options=DEFAULT_OPTIONS,
                 )
@@ -316,7 +316,7 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
 
             else:
                 return self.async_create_entry(
-                    title=user_input[CONF_USERNAME],
+                    title=login_input[CONF_USERNAME],
                     data=auth_data,
                     options=DEFAULT_OPTIONS,
                 )
@@ -363,12 +363,11 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
             except InvalidHost, InvalidURL:
                 errors["base"] = "invalid_host"
 
-            except EzvizAuthVerificationCode:
-                self._mfa_data = dict(user_input)
-                self._mfa_action = "reauth"
-                return await self.async_step_mfa()
-
-            except PyEzvizError, AuthTestResultFailed:
+            except (
+                EzvizAuthVerificationCode,
+                PyEzvizError,
+                AuthTestResultFailed,
+            ):
                 errors["base"] = "invalid_auth"
 
             except Exception:
@@ -465,9 +464,16 @@ class EzvizConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="ezviz_cloud_account_missing")
 
         if user_input is not None:
+            # Prefer a newer regional api_url persisted by token refresh handoff.
+            saved_token = await TokenStore(self.hass, entry).async_load()
+            reauth_url = (
+                saved_token.get("api_url")
+                if isinstance(saved_token, Mapping) and saved_token.get("api_url")
+                else entry.data[CONF_URL]
+            )
             login_input = {
                 **user_input,
-                CONF_URL: entry.data[CONF_URL],
+                CONF_URL: reauth_url,
                 CONF_FEATURE_CODE: secrets.token_hex(16),
             }
 

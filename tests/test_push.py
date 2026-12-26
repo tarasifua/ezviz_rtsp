@@ -29,7 +29,11 @@ from custom_components.ezviz_rtsp.const import (
     EVENT_PUSH,
 )
 from custom_components.ezviz_rtsp.event import is_doorbell_camera
-from custom_components.ezviz_rtsp.push import EzvizPushManager, parse_push_event
+from custom_components.ezviz_rtsp.push import (
+    EzvizPushManager,
+    parse_device_status,
+    parse_push_event,
+)
 from custom_components.ezviz_rtsp.pyezvizapi.constants import ANDROID_PROFILE
 from custom_components.ezviz_rtsp.pyezvizapi.exceptions import (
     EzvizAuthVerificationCode,
@@ -70,6 +74,7 @@ CAMS_DATA: dict[str, dict[str, Any]] = {
         "last_alarm_type_name": "NoAlarm",
         "last_alarm_time": "2026-12-23 10:00:00",
         "last_alarm_pic": "https://img.example/initial.jpg",
+        "switches": {},
         "supportExt": {},
     },
     "IPC1": {
@@ -89,7 +94,8 @@ CAMS_DATA: dict[str, dict[str, Any]] = {
         "last_alarm_type_name": "NoAlarm",
         "last_alarm_time": "2026-12-23 10:00:00",
         "last_alarm_pic": "https://img.example/backyard0.jpg",
-        "supportExt": {},
+        "switches": {3: False, 21: False},
+        "supportExt": {"14": "1"},
     },
 }
 
@@ -202,6 +208,7 @@ async def _setup_entry(hass, entry: MockConfigEntry) -> None:
                     Platform.EVENT,
                     Platform.IMAGE,
                     Platform.SENSOR,
+                    Platform.SWITCH,
                 ]
             },
         ),
@@ -324,6 +331,252 @@ def test_parse_push_event_handles_lock_unlock_and_ignores_dev_status() -> None:
         parse_push_event(
             "IPC1",
             {"ext": {"x-type": "devStatus", "deviceSerial": "IPC1", "key": "switch_3"}},
+        )
+        is None
+    )
+
+
+def test_parse_push_event_rejects_conflicting_serials() -> None:
+    assert (
+        parse_push_event(
+            "IPC1",
+            {
+                "deviceSerial": "DP2C1",
+                "alert": "Motion detected",
+                "ext": {
+                    "channel_type": 1,
+                    "device_serial": "IPC1",
+                    "alert_type_code": 10002,
+                    "msgId": "conflict-1",
+                },
+            },
+        )
+        is None
+    )
+    assert (
+        parse_push_event(
+            "IPC1",
+            {
+                "alert": "Motion detected",
+                "ext": {
+                    "channel_type": 1,
+                    "device_serial": "IPC1",
+                    "deviceSerial": "DP2C1",
+                    "alert_type_code": 10002,
+                    "msgId": "conflict-2",
+                },
+            },
+        )
+        is None
+    )
+
+
+def test_parse_push_event_handles_intercom_call_without_sound_markers() -> None:
+    # Full family-14 incoming call triggers a ring even without soundType=2701.
+    ring = parse_push_event(
+        "DP2C1",
+        {
+            "alert": "Visitor at the door",
+            "ext": {
+                "channel_type": 14,
+                "device_serial": "DP2C1",
+                "calling_id": "call-100",
+                "calling_type": 1,
+                "calling_status": 1,
+                "channel_no": 1,
+                "time": "2026-12-26 12:00:00",
+            },
+        },
+    )
+    assert ring is not None
+    assert ring.event_type == "ring"
+    assert ring.code == "1"
+    assert ring.event_id == "call:call-100"
+    assert ring.calling_type == 1
+    assert ring.calling_status == 1
+    assert ring.as_event_attributes()["calling_type"] == 1
+    assert ring.as_event_attributes()["calling_status"] == 1
+
+    # Hangup/cancel (calling_status == 2) does NOT ring even if soundType is echoed.
+    hangup = parse_push_event(
+        "DP2C1",
+        {
+            "soundType": 2701,
+            "sound": "doorbell_ring",
+            "ext": {
+                "channel_type": 14,
+                "device_serial": "DP2C1",
+                "calling_id": "call-100",
+                "calling_type": 1,
+                "calling_status": 2,
+            },
+        },
+    )
+    assert hangup is None
+
+
+def test_parse_push_event_handles_leave_message_and_ignores_device_and_system() -> None:
+    leave = parse_push_event(
+        "DP2C1",
+        {
+            "alert": "Visitor left a message",
+            "ext": {
+                "channel_type": "2",
+                "device_serial": "DP2C1",
+                "channel_no": 1,
+                "leave_event_code": 1001,
+                "leave_id": "lv-42",
+                "leave_length": 15,
+                "time": "2026-12-26 12:05:00",
+            },
+        },
+    )
+    assert leave is not None
+    assert leave.event_type == "leave_message"
+    assert leave.code == "1001"
+    assert leave.event_id == "leave:lv-42"
+    assert leave.leave_length == 15
+    assert leave.is_motion is False
+    assert leave.as_event_attributes()["leave_length"] == 15
+
+    # Device updates (family 3) and system messages (family 4) are not alarms.
+    assert (
+        parse_push_event(
+            "IPC1",
+            {
+                "ext": {
+                    "channel_type": "3",
+                    "device_serial": "IPC1",
+                    "device_event_code": 2001,
+                    "time": "2026-12-26 12:06:00",
+                }
+            },
+        )
+        is None
+    )
+    assert (
+        parse_push_event(
+            "IPC1",
+            {
+                "ext": {
+                    "channel_type": "4",
+                    "device_serial": "IPC1",
+                    "system_event_code": 3001,
+                }
+            },
+        )
+        is None
+    )
+
+
+def test_parse_push_event_rejects_malformed_channel_type_and_non_ascii_codes() -> None:
+    assert (
+        parse_push_event(
+            "IPC1",
+            {
+                "alert": "Bad family",
+                "ext": {
+                    "channel_type": "abc",
+                    "device_serial": "IPC1",
+                    "alert_type_code": 10002,
+                },
+            },
+        )
+        is None
+    )
+    assert (
+        parse_push_event(
+            "IPC1",
+            {
+                "alert": "Negative family",
+                "ext": {
+                    "channel_type": -1,
+                    "device_serial": "IPC1",
+                    "alert_type_code": 10002,
+                },
+            },
+        )
+        is None
+    )
+    # Non-ASCII digits must not be treated as soundType 2701.
+    alarm = parse_push_event(
+        "DP2C1",
+        {
+            "soundType": "٢٧٠١",
+            "ext": {
+                "channel_type": 1,
+                "device_serial": "DP2C1",
+                "alert_type_code": 10002,
+            },
+        },
+    )
+    assert alarm is not None
+    assert alarm.event_type == "alarm"
+
+
+def test_parse_device_status_handles_switch_defence_and_v3_lock_status() -> None:
+    sw = parse_device_status(
+        {
+            "ext": {
+                "x-type": "devStatus",
+                "deviceSerial": "IPC1",
+                "localIndex": "0",
+                "key": "switch_3",
+                "value": True,
+            }
+        }
+    )
+    assert sw is not None
+    assert sw.serial == "IPC1"
+    assert sw.switch_id == 3
+    assert sw.switch_enabled is True
+    assert sw.defence_enabled is None
+    assert sw.lock_status is None
+
+    defence = parse_device_status(
+        {
+            "ext": {
+                "x-type": "devStatus",
+                "deviceSerial": "IPC1",
+                "localIndex": "0",
+                "key": "defence_setting",
+                "value": {"status": 0},
+            }
+        }
+    )
+    assert defence is not None
+    assert defence.serial == "IPC1"
+    assert defence.defence_enabled is False
+
+    lock = parse_device_status(
+        {
+            "ext": {
+                "x-type": "devStatus",
+                "version": "v3",
+                "deviceSerial": "HP7",
+                "localIndex": "0",
+                "key": "lock_status",
+                "value": '{"door": 1, "lock": 2, "signal": 80}',
+            }
+        }
+    )
+    assert lock is not None
+    assert lock.serial == "HP7"
+    assert lock.lock_status == {"channel": 0, "door": 1, "lock": 2, "signal": 80}
+
+    # Conflicting envelope serial is rejected.
+    assert (
+        parse_device_status(
+            {
+                "deviceSerial": "OTHER",
+                "ext": {
+                    "x-type": "devStatus",
+                    "deviceSerial": "IPC1",
+                    "localIndex": "0",
+                    "key": "switch_3",
+                    "value": True,
+                },
+            }
         )
         is None
     )
@@ -577,13 +830,128 @@ async def test_channel99_push_delivers_instant_doorbell_and_motion_events(hass) 
     assert hass.states.get(ipc_motion_id).state == "on"
     assert hass.states.get(ipc_alarm_id).attributes[ATTR_EVENT_TYPE] == "alarm"
 
-    # 7) devStatus messages are ignored and do not fire ezviz_rtsp_push_event.
+    # 7) devStatus switch/defence updates merge into coordinator & switches immediately
+    #    without firing ezviz_rtsp_push_event.
     before_count = len(bus_events)
+    light_switch_id = ent_reg.async_get_entity_id(
+        "switch", DOMAIN, "IPC1_Backyard.LIGHT"
+    )
+    assert light_switch_id is not None
+    assert hass.states.get(light_switch_id).state == "off"
+
     client.mqtt.on_message_callback(
-        {"ext": {"x-type": "devStatus", "deviceSerial": "IPC1", "key": "switch_3"}}
+        {
+            "ext": {
+                "x-type": "devStatus",
+                "deviceSerial": "IPC1",
+                "localIndex": "0",
+                "key": "switch_3",
+                "value": True,
+            }
+        }
+    )
+    client.mqtt.on_message_callback(
+        {
+            "ext": {
+                "x-type": "devStatus",
+                "deviceSerial": "IPC1",
+                "localIndex": "0",
+                "key": "defence_setting",
+                "value": {"status": 0},
+            }
+        }
     )
     await hass.async_block_till_done()
     assert len(bus_events) == before_count
+    assert hass.states.get(light_switch_id).state == "on"
+    assert entry.runtime_data.data["IPC1"]["alarm_notify"] is False
+
+    # 7a) v3 lock_status devStatus emits ezviz_rtsp_push_event with normalized codes.
+    client.mqtt.on_message_callback(
+        {
+            "ext": {
+                "x-type": "devStatus",
+                "version": "v3",
+                "deviceSerial": "DP2C1",
+                "localIndex": "0",
+                "key": "lock_status",
+                "value": {"door": 0, "lock": 1},
+            }
+        }
+    )
+    await hass.async_block_till_done()
+    assert len(bus_events) == before_count + 1
+    assert bus_events[-1]["device_id"] == dp2c_device.id
+    assert bus_events[-1]["lock_status"] == {"channel": 0, "door": 0, "lock": 1}
+
+    # 7b) Leave message (family 2) triggers leave_message event without clobbering
+    #     last_alarm_pic or Motion_Trigger.
+    prev_dp2c_pic = entry.runtime_data.data["DP2C1"]["last_alarm_pic"]
+    client.mqtt.on_message_callback(
+        {
+            "alert": "Visitor left a message",
+            "ext": {
+                "channel_type": "2",
+                "device_serial": "DP2C1",
+                "channel_no": 1,
+                "leave_event_code": 1001,
+                "leave_id": "leave-7",
+                "leave_length": 12,
+                "time": "2026-12-26 12:10:00",
+            },
+        }
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(dp2c_alarm_id).attributes[ATTR_EVENT_TYPE] == "leave_message"
+    assert hass.states.get(dp2c_alarm_id).attributes["leave_length"] == 12
+    assert hass.states.get(motion_entity_id).state == "off"
+    assert entry.runtime_data.data["DP2C1"]["last_alarm_pic"] == prev_dp2c_pic
+
+    # 7c) Device update (family 3) and system message (family 4) fire ezviz_rtsp_push_event
+    #     with resolved device_id without triggering alarm/motion.
+    bus_before_fam34 = len(bus_events)
+    client.mqtt.on_message_callback(
+        {
+            "ext": {
+                "channel_type": "3",
+                "device_serial": "IPC1",
+                "device_event_code": 2001,
+                "time": "2026-12-26 12:11:00",
+            }
+        }
+    )
+    client.mqtt.on_message_callback(
+        {
+            "ext": {
+                "channel_type": "4",
+                "device_serial": "IPC1",
+                "system_event_code": 3001,
+            }
+        }
+    )
+    await hass.async_block_till_done()
+    assert len(bus_events) == bus_before_fam34 + 2
+    assert bus_events[-2]["ext"]["device_event_code"] == 2001
+    assert bus_events[-1]["ext"]["system_event_code"] == 3001
+
+    # 7d) Conflicting envelope/ext device serials are dropped without updating state.
+    bus_before_conflict = len(bus_events)
+    client.mqtt.on_message_callback(
+        {
+            "deviceSerial": "DP2C1",
+            "alert": "Motion detected",
+            "ext": {
+                "channel_type": 1,
+                "device_serial": "IPC1",
+                "alert_type_code": 10002,
+                "image": "https://img.example/wrong_cam.jpg",
+                "msgId": "conflict-bus",
+            },
+        }
+    )
+    await hass.async_block_till_done()
+    assert len(bus_events) == bus_before_conflict
+    assert entry.runtime_data.data["IPC1"]["last_alarm_pic"] == "https://img.example/ipc_motion.jpg"
 
     # 8) Unload cleanly stops MQTT and closes the HTTP session.
     assert await hass.config_entries.async_unload(entry.entry_id)
@@ -591,10 +959,17 @@ async def test_channel99_push_delivers_instant_doorbell_and_motion_events(hass) 
     assert client.closed is True
 
 
-async def test_fatal_auth_push_error_triggers_reauth_without_breaking_setup(hass) -> None:
-    _FakePushClient.connect_error = EzvizPushFatalError(
-        "Channel-99 session expired; reauthentication required"
-    )
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Channel-99 session expired; reauthentication required",
+        "Channel-99 session rejected after refresh; reauthentication required",
+    ],
+)
+async def test_fatal_auth_push_error_triggers_reauth_without_breaking_setup(
+    hass, message: str
+) -> None:
+    _FakePushClient.connect_error = EzvizPushFatalError(message)
     entry = _cloud_entry(with_channel99_token=True)
     entry.add_to_hass(hass)
 
@@ -667,3 +1042,45 @@ async def test_initial_registration_rejection_retries_once_when_push_state_empty
         assert "EZVIZ push stopped (EzvizPushFatalError: Channel-99 registration rejected)" in caplog.text
 
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_reauth_prefers_handoff_api_url_from_token_store(hass) -> None:
+    entry = _cloud_entry(with_channel99_token=False)
+    entry.add_to_hass(hass)
+
+    # Simulate a token refresh handoff that persisted a new regional api_url.
+    await TokenStore(hass, entry).async_save(
+        {**CHANNEL99_TOKEN, "api_url": "apiisgp.ezvizlife.com"}
+    )
+
+    flow = EzvizConfigFlow()
+    flow.hass = hass
+    flow.handler = DOMAIN
+    flow.context = {"source": "reauth", "entry_id": entry.entry_id}
+
+    seen_urls: list[str] = []
+
+    def _fake_validate(data: dict[str, Any], sms_code=None) -> dict[str, Any]:
+        seen_urls.append(data[CONF_URL])
+        return {
+            CONF_SESSION_ID: "sid-new",
+            CONF_RFSESSION_ID: "rf-new",
+            CONF_URL: data[CONF_URL],
+            CONF_TYPE: ATTR_TYPE_CLOUD,
+            CONF_TOKEN: {**CHANNEL99_TOKEN, "api_url": data[CONF_URL]},
+        }
+
+    with (
+        patch(
+            "custom_components.ezviz_rtsp.config_flow._validate_and_create_auth",
+            side_effect=_fake_validate,
+        ),
+        patch.object(hass.config_entries, "async_reload", return_value=True),
+    ):
+        result = await flow.async_step_reauth_confirm(
+            {"username": "owner@example.com", "password": "secret"}
+        )
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "reauth_successful"
+    assert seen_urls == ["apiisgp.ezvizlife.com"]

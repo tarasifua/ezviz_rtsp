@@ -12,15 +12,12 @@ the card lets the box be the right height from the first paint.
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
-
-_LOGGER = logging.getLogger(__name__)
 
 DATA_SHAPES = f"{DOMAIN}_picture_shapes"
 DATA_SHAPES_STORE = f"{DOMAIN}_picture_shapes_store"
@@ -44,16 +41,21 @@ def jpeg_size(data: bytes | bytearray) -> tuple[int, int] | None:
         return None
     i = 2
     end = len(data)
-    while i + 9 < end:
+    while i + 8 < end:
         if data[i] != 0xFF:
             i += 1
             continue
         marker = data[i + 1]
-        # Markers that carry no length field.
-        if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+        # Any marker may be preceded by 0xFF fill bytes (ITU-T T.81 B.1.1.2).
+        if marker == 0xFF:
+            i += 1
+            continue
+        # Byte-stuffed 0xFF00 or markers that carry no length field.
+        if marker in (0x00, 0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
             i += 2
             continue
-        if marker == 0xD9:  # end of image, no frame seen
+        # End of image or start of entropy-coded scan: no SOF follows.
+        if marker in (0xD9, 0xDA):
             return None
         length = (data[i + 2] << 8) | data[i + 3]
         if length < 2:
@@ -97,7 +99,12 @@ def shape_for(hass: HomeAssistant, serial: str) -> tuple[int, int] | None:
     if not isinstance(shape, (list, tuple)) or len(shape) != 2:
         return None
     width, height = shape
-    if not isinstance(width, int) or not isinstance(height, int):
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+    ):
         return None
     return (width, height) if width > 0 and height > 0 else None
 
@@ -115,9 +122,12 @@ async def async_remember_picture(
     if size is None:
         return
     cache = await _cache(hass)
-    if cache.get(serial) == [size[0], size[1]]:
+    shape = [size[0], size[1]]
+    if cache.get(serial) == shape:
         return
-    cache[serial] = [size[0], size[1]]
     storage: Store = hass.data[DATA_SHAPES_STORE]
     async with hass.data[DATA_SHAPES_LOCK]:
+        if cache.get(serial) == shape:
+            return
+        cache[serial] = shape
         await storage.async_save(cache)

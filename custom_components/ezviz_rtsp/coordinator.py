@@ -4,7 +4,6 @@ import asyncio
 import logging
 from collections import OrderedDict
 from collections.abc import Mapping
-from copy import deepcopy
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, override
 
@@ -27,7 +26,7 @@ from .pyezvizapi.exceptions import (
 
 if TYPE_CHECKING:
     from .live import LiveStream
-    from .push import EzvizPushManager
+    from .push import EzvizPushManager, PushDeviceStatus
     from .tokens import TokenStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -104,29 +103,6 @@ class EzvizDataUpdateCoordinator(DataUpdateCoordinator):
         if alarm is None:
             return
 
-        changes: dict[str, Any] = {}
-        if alarm.code is not None:
-            changes["last_alarm_type_code"] = alarm.code
-        if alarm.name is not None:
-            changes["last_alarm_type_name"] = alarm.name
-        if alarm.time is not None:
-            changes["last_alarm_time"] = alarm.time
-        if alarm.image is not None:
-            changes["last_alarm_pic"] = alarm.image
-        if alarm.is_motion:
-            changes["Motion_Trigger"] = True
-
-        current = self.data[serial]
-        if changes and any(current.get(key) != val for key, val in changes.items()):
-            snapshot = dict(self.data)
-            updated = deepcopy(current)
-            updated.update(changes)
-            snapshot[serial] = updated
-            # Push is a partial observation: keep last_update_success and the
-            # polling schedule untouched while notifying listening entities.
-            self.data = snapshot
-            self.async_update_listeners()
-
         if alarm.event_id is not None:
             dedupe_key = (serial, alarm.event_id)
             if dedupe_key in self._seen_push_ids:
@@ -135,8 +111,68 @@ class EzvizDataUpdateCoordinator(DataUpdateCoordinator):
             while len(self._seen_push_ids) > _MAX_SEEN_PUSH_IDS:
                 self._seen_push_ids.popitem(last=False)
 
+        changes: dict[str, Any] = {}
+        if alarm.event_type != "leave_message":
+            if alarm.code is not None:
+                changes["last_alarm_type_code"] = alarm.code
+            if alarm.name is not None:
+                changes["last_alarm_type_name"] = alarm.name
+            if alarm.time is not None:
+                changes["last_alarm_time"] = alarm.time
+            if alarm.image is not None:
+                changes["last_alarm_pic"] = alarm.image
+            if alarm.is_motion:
+                changes["Motion_Trigger"] = True
+
+        current = self.data[serial]
+        if changes and any(current.get(key) != val for key, val in changes.items()):
+            snapshot = dict(self.data)
+            updated = dict(current)
+            updated.update(changes)
+            snapshot[serial] = updated
+            # Push is a partial observation: keep last_update_success and the
+            # polling schedule untouched while notifying listening entities.
+            self.data = snapshot
+            self.async_update_listeners()
+
         async_dispatcher_send(self.hass, SIGNAL_PUSH_ALARM.format(serial), alarm)
         if alarm.event_type == "ring":
             async_dispatcher_send(
                 self.hass, SIGNAL_DOORBELL_EVENT.format(serial), alarm
             )
+
+    @callback
+    def async_merge_device_status(self, status: PushDeviceStatus) -> None:
+        """Merge a normalized devStatus switch/defence push into coordinator state."""
+        if not self.data or status.serial not in self.data:
+            return
+
+        current = self.data[status.serial]
+        updated: dict[str, Any] | None = None
+
+        if status.switch_id is not None and status.switch_enabled is not None:
+            switches = current.get("switches")
+            if (
+                isinstance(switches, dict)
+                and status.switch_id in switches
+                and switches[status.switch_id] != status.switch_enabled
+            ):
+                updated = dict(current)
+                updated["switches"] = {**switches, status.switch_id: status.switch_enabled}
+
+        if (
+            status.defence_enabled is not None
+            and "alarm_notify" in current
+            and current.get("alarm_notify") != status.defence_enabled
+        ):
+            if updated is None:
+                updated = dict(current)
+            updated["alarm_notify"] = status.defence_enabled
+
+        if updated is None:
+            return
+
+        snapshot = dict(self.data)
+        snapshot[status.serial] = updated
+        self.data = snapshot
+        self.async_update_listeners()

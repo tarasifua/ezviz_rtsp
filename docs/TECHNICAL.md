@@ -206,33 +206,47 @@ EZVIZ's cloud push uses the channel-99 protocol implemented by the bundled
   affecting polling, retries initial `/v3/push/token` registration once after
   15 seconds if rejected before `push_state` exists, and triggers reauth on
   session-expired fatal errors.
-- **Dispatch & entities (`coordinator.py`, `event.py`):** Incoming pushes on
-  the MQTT thread are copied onto the HA event loop, enriched with the resolved
-  `device_id` (`async_get_device_by_identifier`), merged into coordinator state,
-  and fired as `ezviz_rtsp_push_event`. Both CSV alarm pushes
-  (`channel_type == 1`) and doorbell/peephole call pushes (`channel_type == 14`
-  with `soundType == 2701` or `sound == "doorbell_ring"`) are normalized;
-  `devStatus` frames are ignored. Event-entity triggers are deduplicated by
-  `msgId`/`calling_id` and dispatched via `SIGNAL_PUSH_ALARM` (`EzvizAlarmEvent`)
-  and `SIGNAL_DOORBELL_EVENT` (`EzvizDoorbellEvent` for `BDoorBell`, `CatEye`,
-  and cameras advertising doorbell capabilities).
+- **Dispatch & entities (`coordinator.py`, `event.py`, `push.py`):** Incoming
+  pushes on the MQTT thread are validated for consistent device serials and
+  copied onto the HA event loop:
+  - **Alarms, calls & leave messages:** CSV alarm pushes (`channel_type == 1`),
+    doorbell leave messages (`channel_type == 2`), and doorbell/peephole call
+    pushes (`channel_type == 14`, using `normalize_intercom_call()` for
+    incoming calls with fallback to `soundType == 2701` / `doorbell_ring`) are
+    normalized, merged into coordinator state, enriched with `device_id`, and
+    fired as `ezviz_rtsp_push_event`. Event-entity triggers are deduplicated by
+    `msgId`/`calling_id`/`leave_id` and dispatched via `SIGNAL_PUSH_ALARM`
+    (`EzvizAlarmEvent`: `alarm`, `ring`, `lock_unlocked`, `leave_message`) and
+    `SIGNAL_DOORBELL_EVENT` (`EzvizDoorbellEvent`: `ring`, for `BDoorBell`,
+    `CatEye`, and cameras advertising doorbell capabilities).
+  - **Device & system messages (`channel_type` 3 & 4):** Enriched with
+    `device_id` and emitted on `ezviz_rtsp_push_event` without triggering
+    alarm or motion state.
+  - **Device status (`devStatus`):** Parsed via `pyezvizapi`'s
+    `normalize_switch_status_event()`, `normalize_defence_setting_event()`, and
+    `normalize_lock_status_event()`. Switch and defence updates merge silently
+    into coordinator state so HA switches, lights, and camera motion-detection
+    flags update immediately without spamming `ezviz_rtsp_push_event`; v3
+    `lock_status` reports emit `ezviz_rtsp_push_event` with normalized raw
+    `lock_status` codes.
 
 ---
 
 ## The bundled pyezvizapi
 
-This integration needs a **2.x `pyezvizapi`** for SD-card playback over the
-cloud relay, while Home Assistant's built-in EZVIZ integration pins 1.x. Home
-Assistant installs every integration's Python requirements into one environment,
-so it can hold only one version of a package — and a custom integration that
-requires a version the built-in one rules out is exactly what hassfest flags:
+This integration needs a modern **`pyezvizapi` (3.x)** for SD-card playback
+over the cloud relay and channel-99 instant push notifications, while Home
+Assistant's built-in EZVIZ integration pins 1.x. Home Assistant installs every
+integration's Python requirements into one environment, so it can hold only one
+version of a package — and a custom integration that requires a version the
+built-in one rules out is exactly what hassfest flags:
 
 ```
-[REQUIREMENTS] Requirement pyezvizapi==2.9.1 is incompatible with
+[REQUIREMENTS] Requirement pyezvizapi==3.0.0 is incompatible with
 pyezvizapi==1.0.5.0, which Home Assistant depends on.
 ```
 
-To avoid that, this integration **ships its own copy** of `pyezvizapi` 2.9.1
+To avoid that, this integration **ships its own copy** of `pyezvizapi` 3.0.0
 inside `custom_components/ezviz_rtsp/pyezvizapi/` and imports it from there. It
 does **not** list `pyezvizapi` in its `requirements`, so Home Assistant never
 installs or replaces it, and this integration can run next to the built-in
@@ -244,11 +258,15 @@ imports point at the bundled location (only the import lines are rewritten;
 logger names, docstrings and thread names are left alone). Its own runtime
 dependencies (`paho-mqtt`, `pycryptodome`, `tzdata`, `xmltodict`) are listed in
 the manifest and installed normally; `requests` and `cryptography` come with
-Home Assistant.
+Home Assistant. `pyezvizapi` 3.0.0 requires Python 3.13+ (Home Assistant
+2026.10+ runs Python 3.14); its optional `[images]` (`PyTurboJPEG` /
+`libturbojpeg` for vertically stacked multi-lens JPEG splitting) and
+`[streaming]` (`av`) extras are not used by this integration.
 
 To update the library, run **`scripts/vendor_pyezvizapi.sh <version>`**: it
 fetches that release from PyPI, drops it in, and rewrites its import root (pass
 a path to an already-unpacked folder instead of a version to copy that). After
-running it, review the diff, bump the version named in `CHANGELOG.md`, and run
-`ruff check .` and the tests. The script reproduces the committed tree
-byte-for-byte when run against the same release.
+running it, review the diff, bump `DEFAULT_VERSION` in the script and the
+version named in `docs/TECHNICAL.md`, `docs/PROJECT_MAP.md`, and
+`CHANGELOG.md`, then run `ruff check .` and the tests. The script reproduces
+the committed tree byte-for-byte when run against the same release.

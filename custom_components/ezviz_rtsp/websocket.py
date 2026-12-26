@@ -29,7 +29,6 @@ from .recordings import (
     RecordingError,
     async_clip_states,
     async_get_clip,
-    async_get_store,
     async_get_temp_clip,
     async_list_day,
     async_month_days,
@@ -63,14 +62,23 @@ def _loaded_entries(hass: HomeAssistant) -> list[ConfigEntry]:
     ]
 
 
-def _battery_entity_id(registry: er.EntityRegistry, serial: str) -> str | None:
-    """The battery sensor of a camera, so the card can show its charge."""
+def _battery_entity_ids(
+    registry: er.EntityRegistry, entry_id: str
+) -> dict[str, str]:
+    """Map camera serial -> battery sensor entity_id for one config entry."""
     suffix = ".battery_level"
-    for entity in registry.entities.values():
+    result: dict[str, str] = {}
+    for entity in er.async_entries_for_config_entry(registry, entry_id):
         unique_id = entity.unique_id or ""
-        if entity.platform == DOMAIN and entity.domain == "sensor" and unique_id.startswith(f"{serial}_") and unique_id.endswith(suffix):
-            return entity.entity_id
-    return None
+        if (
+            entity.platform == DOMAIN
+            and entity.domain == "sensor"
+            and unique_id.endswith(suffix)
+            and "_" in unique_id
+        ):
+            serial = unique_id.split("_", 1)[0]
+            result.setdefault(serial, entity.entity_id)
+    return result
 
 
 @websocket_command({vol.Required("type"): f"{DOMAIN}/devices"})
@@ -84,6 +92,9 @@ async def ws_get_devices(
     for entry in _loaded_entries(hass):
         codes = entry.options.get(CONF_CODES, {})
         data = getattr(getattr(entry, "runtime_data", None), "data", None) or {}
+        if not data:
+            continue
+        battery_ids = _battery_entity_ids(registry, entry.entry_id)
         for serial, value in data.items():
             shape = shape_for(hass, serial)
             devices.append(
@@ -95,7 +106,7 @@ async def ws_get_devices(
                     "has_code": serial in codes,
                     "battery": value.get("battery_level") is not None,
                     "battery_level": value.get("battery_level"),
-                    "battery_entity_id": _battery_entity_id(registry, serial),
+                    "battery_entity_id": battery_ids.get(serial),
                     "entity_id": registry.async_get_entity_id("camera", DOMAIN, serial),
                     # The picture's shape, so the card sizes its box before the
                     # picture loads instead of growing a moment later.
@@ -200,7 +211,7 @@ async def ws_recordings(
             "local": local,
             "incomplete": incomplete,
         }
-        for (begin, end), (local, incomplete) in zip(recordings, states)
+        for (begin, end), (local, incomplete) in zip(recordings, states, strict=True)
     ]
     rows.reverse()
     connection.send_result(
@@ -254,7 +265,7 @@ async def ws_recording_days(
         return
     connection.send_result(
         msg["id"],
-        {"serial": camera.serial, "month": msg["month"], **result},
+        {"serial": camera.serial, "month": f"{year:04d}-{month:02d}", **result},
     )
 
 
@@ -272,8 +283,12 @@ async def ws_recording_progress(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     """How far a clip that is being fetched from the camera has got."""
-    store = await async_get_store(hass)
-    state = store.progress.get((msg["serial"], msg["begin"], msg["end"], msg["format"]))
+    store = hass.data.get(DATA_RECORDINGS)
+    state = (
+        store.progress.get((msg["serial"], msg["begin"], msg["end"], msg["format"]))
+        if store is not None
+        else None
+    )
     if state is None:
         connection.send_result(msg["id"], {"active": False})
         return
