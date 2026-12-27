@@ -83,14 +83,18 @@ Pick your region, type the e-mail/phone and password, and — if your account ha
 two-step verification on — the code EZVIZ sends you. That's it. Your battery
 cameras appear as normal camera entities and start showing video.
 
-The account session is stored in the config entry and renewed quietly in the
-background, so a restart doesn't make you log in again.
+The account session and push keys are stored privately in Home Assistant's
+storage and renewed quietly in the background, so a restart doesn't make you
+log in again.
 
 Each camera also gets a **Snapshot** image entity
 (`image.<camera>_snapshot`), updated whenever a fresh picture is taken, and a
 **Request snapshot** button in its **Controls** section
 (`button.<camera>_request_snapshot`). See
-[Fresh pictures on demand](#fresh-pictures-on-demand).
+[Fresh pictures on demand](#fresh-pictures-on-demand). The standard EZVIZ
+camera actions (`ezviz_rtsp.wake_device` and
+`ezviz_rtsp.set_alarm_detection_sensibility`) are available under `ezviz_rtsp`
+too.
 
 ---
 
@@ -193,7 +197,9 @@ continuous stream. Both limits are configurable (see
 
 The **visual editor** lists your cameras and groups the options into **Camera**,
 **Playback**, **Picture and snapshots**, **Buttons and battery** and
-**Recordings** sections, so nothing above has to be typed by hand.
+**Recordings** sections, so nothing above has to be typed by hand. Both the
+card and its visual editor follow Home Assistant's language (English and
+Ukrainian built in).
 
 ---
 
@@ -595,6 +601,81 @@ in under a second:
   also fire `ezviz_rtsp_push_event` on the HA event bus with the decoded
   payload and the resolved HA `device_id`.
 
+Once EZVIZ dispatches a push, Home Assistant receives and fires it in under a
+second. For cloud-side AI detections (such as *AI Human Detection*), EZVIZ's
+own cloud analysis can add ~10–15 seconds between the camera timestamp (`time`)
+and when EZVIZ actually sends the push (`pushTime`).
+
+### Using push events in automations
+
+**Doorbell ring** — fires on every press, even back-to-back rings:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.front_door_doorbell
+    not_from: "unavailable"
+    not_to:
+      - "unavailable"
+      - "unknown"
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      title: "Front door"
+      message: "Someone rang the doorbell"
+```
+
+**Motion or AI person alarm** — filter `event.<camera>_alarm` by `event_type`
+(and optionally by `code` to match a specific detection type, such as `10120`
+for *AI Human Detection*):
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.driveway_gate_alarm
+    not_from: "unavailable"
+    not_to:
+      - "unavailable"
+      - "unknown"
+conditions:
+  - condition: state
+    entity_id: event.driveway_gate_alarm
+    attribute: event_type
+    state: alarm
+  # Optional: only trigger on a specific EZVIZ alarm code
+  - condition: state
+    entity_id: event.driveway_gate_alarm
+    attribute: code
+    state: "10120"
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      title: "Driveway gate"
+      message: "{{ state_attr('event.driveway_gate_alarm', 'name') or 'Motion detected' }}"
+```
+
+You can match `lock_unlocked` or `leave_message` on `event.<camera>_alarm` the
+same way (for `leave_message`, `leave_length` is available as an attribute).
+
+**Raw push bus event (`ezviz_rtsp_push_event`)** — useful when you want to
+match fields from the full decoded payload (such as `ext.alert_type_code`,
+`soundType`, or v3 smart-lock `lock_status`):
+
+```yaml
+triggers:
+  - trigger: event
+    event_type: ezviz_rtsp_push_event
+    event_data:
+      device_id: "<your_ha_device_id>"
+conditions:
+  - condition: template
+    value_template: "{{ trigger.event.data.ext.alert_type_code | int(0) == 10120 }}"
+actions:
+  - action: notify.mobile_app_phone
+    data:
+      message: "Person detected ({{ trigger.event.data.alert }})"
+```
+
 > **Upgrading from 2.2.x:** Instant push requires signing in once with EZVIZ's
 > push profile. Your cameras continue polling normally after updating while Home
 > Assistant prompts you to **Reauthenticate** under **Settings → Devices &
@@ -622,6 +703,7 @@ These models have been tested end to end:
 | **CP1** | indoor pan/tilt camera | Works with this integration. |
 | **TY2** | indoor pan/tilt camera | Works with this integration. |
 | **C6N** | outdoor pan/tilt camera | Works with this integration. |
+| **H80x** | outdoor dual-lens pan/tilt camera | Works with this integration. |
 
 If you try another model, an issue with the result is welcome.
 
@@ -683,6 +765,35 @@ fetches the recording again automatically. A clip the camera itself sends short
 is kept as it is, and that verdict is remembered across restarts. Such a row
 shows an orange alert cloud, and while it is fetched again the card says **"The
 saved recording is incomplete — downloading it again…"**.
+
+</details>
+
+<details>
+<summary>Push events aren't arriving (or event entities stay <code>unknown</code>)</summary>
+
+1. Check **Settings → Devices & Services** for a **Reauthenticate** prompt on
+   **Ezviz Cloud with Video** — sessions migrated from 2.2.x keep polling until
+   you sign in once with EZVIZ's push profile.
+2. Open **Developer Tools → Events**, listen to `ezviz_rtsp_push_event`, and
+   trigger an alert on the camera to confirm whether EZVIZ is delivering push
+   frames.
+3. For detailed diagnostics, enable debug logging for:
+
+   ```yaml
+   logger:
+     logs:
+       custom_components.ezviz_rtsp.push: debug
+       pyezvizapi.push.structure: debug
+       pyezvizapi.mqtt: debug
+       pyezvizapi._longlink_worker: debug
+   ```
+
+   `domain=1000, command=1` confirms the push connection is alive (keepalive);
+   `domain=9000, command=1` is an incoming notification.
+4. For cloud-side AI detections (e.g. *AI Human Detection*), EZVIZ's cloud can
+   take ~10–15 seconds to process the clip before dispatching the push — the
+   gap between `ext.time` and `pushTime` is EZVIZ's processing time, not HA
+   polling.
 
 </details>
 
