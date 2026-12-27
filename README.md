@@ -769,35 +769,6 @@ saved recording is incomplete — downloading it again…"**.
 </details>
 
 <details>
-<summary>Push events aren't arriving (or event entities stay <code>unknown</code>)</summary>
-
-1. Check **Settings → Devices & Services** for a **Reauthenticate** prompt on
-   **Ezviz Cloud with Video** — sessions migrated from 2.2.x keep polling until
-   you sign in once with EZVIZ's push profile.
-2. Open **Developer Tools → Events**, listen to `ezviz_rtsp_push_event`, and
-   trigger an alert on the camera to confirm whether EZVIZ is delivering push
-   frames.
-3. For detailed diagnostics, enable debug logging for:
-
-   ```yaml
-   logger:
-     logs:
-       custom_components.ezviz_rtsp.push: debug
-       pyezvizapi.push.structure: debug
-       pyezvizapi.mqtt: debug
-       pyezvizapi._longlink_worker: debug
-   ```
-
-   `domain=1000, command=1` confirms the push connection is alive (keepalive);
-   `domain=9000, command=1` is an incoming notification.
-4. For cloud-side AI detections (e.g. *AI Human Detection*), EZVIZ's cloud can
-   take ~10–15 seconds to process the clip before dispatching the push — the
-   gap between `ext.time` and `pushTime` is EZVIZ's processing time, not HA
-   polling.
-
-</details>
-
-<details>
 <summary>A recording won't play</summary>
 
 "The camera refused to play the recording" means another session still has the
