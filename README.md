@@ -601,11 +601,6 @@ in under a second:
   also fire `ezviz_rtsp_push_event` on the HA event bus with the decoded
   payload and the resolved HA `device_id`.
 
-Once EZVIZ dispatches a push, Home Assistant receives and fires it in under a
-second. For cloud-side AI detections (such as *AI Human Detection*), EZVIZ's
-own cloud analysis can add ~10–15 seconds between the camera timestamp (`time`)
-and when EZVIZ actually sends the push (`pushTime`).
-
 ### Using push events in automations
 
 **Doorbell ring** — fires on every press, even back-to-back rings:
